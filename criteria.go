@@ -49,11 +49,14 @@ type CriteriaReport struct {
 	ErrorRateProbes  int64   `json:"steady_error_rate_probes"` // hold workload only (0 for slow)
 	// ThroughputApplicable is false for the hold workload: the payload-rate
 	// criteria (average and worst window) are not evaluated there.
-	ThroughputApplicable bool        `json:"throughput_criteria_applicable"`
-	ErrorRateEvaluated   bool        `json:"error_rate_evaluated"`
-	ErrorRateExceeded    bool        `json:"error_rate_exceeded"`
-	NotEvaluated         []string    `json:"not_evaluated"`
-	Violations           []Violation `json:"violations"`
+	ThroughputApplicable bool `json:"throughput_criteria_applicable"`
+	// CustomerCriteriaApplicable is false for the throughput workload: no
+	// per-customer criterion (rate, tunnels, deficit) is evaluated there.
+	CustomerCriteriaApplicable bool        `json:"customer_criteria_applicable"`
+	ErrorRateEvaluated         bool        `json:"error_rate_evaluated"`
+	ErrorRateExceeded          bool        `json:"error_rate_exceeded"`
+	NotEvaluated               []string    `json:"not_evaluated"`
+	Violations                 []Violation `json:"violations"`
 }
 
 type Violation struct {

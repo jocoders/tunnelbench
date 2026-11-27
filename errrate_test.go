@@ -229,8 +229,13 @@ func TestWorkloadSteadyStateTunnelFailuresFailTheRun(t *testing.T) {
 func TestWorkloadStartupFailuresDoNotCountInSteadyState(t *testing.T) {
 	p := newTestProxy(t, testUser, testPass)
 	fs := newFileServer(t, 1<<20, false)
-	cfg := Config{Clients: 1, ConnsPerClient: 2, MbpsPerClient: 0.16, Startup: 2500 * time.Millisecond,
-		Duration: 1500 * time.Millisecond, MaxErrorRate: defaultMaxErrorRate}
+	// /slow.bin, not /file.bin: a full-speed body fills the socket buffer and
+	// hides the kill (macOS ignores SO_RCVBUF); the read rate must stay close
+	// to slow.bin's send rate for the same reason. The long startup lets the
+	// replaced tunnels settle well before steady state, and the 3 s window
+	// keeps one late reconnect from pushing the average under 90%.
+	cfg := Config{Clients: 1, ConnsPerClient: 2, MbpsPerClient: 0.16, Startup: 3500 * time.Millisecond,
+		Duration: 3 * time.Second, MaxErrorRate: defaultMaxErrorRate}
 	go func() {
 		p.waitLive(t, 2, 2*time.Second)
 		p.KillAll() // ~0.1-2.1 s into startup; backoff is at most ~0.75 s

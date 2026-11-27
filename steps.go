@@ -115,6 +115,9 @@ type winStats struct {
 	peakPages          int64
 	carried            int64 // tunnels up when the window began (under r.mu)
 	canary             *canary
+	// throughput workload: aggregate samples and per-slot bytes at the edges
+	tpSamples          []tpSample
+	slotStart, slotEnd []int64
 }
 
 // ---- planned times (a normal run returns exactly the former cfg values) ----
@@ -179,6 +182,12 @@ type StepProbes struct {
 	Latency *LatencyStats `json:"latency_ms"`
 }
 
+type StepThroughput struct {
+	Aggregate      MbpsStats  `json:"aggregate_mbps"` // per ~1 s sample in the window
+	PerTunnel      TunnelMbps `json:"per_tunnel_mbps"`
+	GainVsPrevious *float64   `json:"p50_gain_vs_previous_step"` // null for step 1
+}
+
 type StepGenerator struct {
 	Available         bool        `json:"available"`
 	Counters          tcpCounters `json:"counters"`
@@ -213,8 +222,13 @@ type StepReport struct {
 	Requests       int64            `json:"requests"`
 	Canary         StepCanary       `json:"latency_canary"`
 	// Probes is present only for the hold workload.
-	Probes    *StepProbes   `json:"hold_probes,omitempty"`
-	Generator StepGenerator `json:"generator"`
+	Probes *StepProbes `json:"hold_probes,omitempty"`
+	// Throughput is present only for the throughput workload.
+	Throughput *StepThroughput `json:"throughput,omitempty"`
+	// Rate is present only for the rate workload (Clients is then the step's
+	// tunnels per second).
+	Rate      *RateWindowReport `json:"rate,omitempty"`
+	Generator StepGenerator     `json:"generator"`
 	// IsVerdictWindow marks the last planned step: the existing criteria
 	// sections are computed over it (informational in a stepped run).
 	IsVerdictWindow bool `json:"is_verdict_window"`
@@ -273,7 +287,8 @@ func (r *Runner) stepReportsUpTo(slotDowns [][]interval, upto int, withNotRun bo
 			sr.Errors[k] = v
 		}
 		// Payload of the clients active in this step (later clients are 0).
-		if len(ws.bytesStart) == len(r.customers) && len(ws.bytesE) == len(r.customers) && secs > 0 {
+		// (the rate workload has no customers: w.clients is its tunnels/s)
+		if len(ws.bytesStart) == len(r.customers) && len(ws.bytesE) == len(r.customers) && len(r.customers) >= w.clients && secs > 0 {
 			var b int64
 			for c := 0; c < w.clients; c++ {
 				b += ws.bytesE[c] - ws.bytesStart[c]
@@ -315,6 +330,18 @@ func (r *Runner) stepReportsUpTo(slotDowns [][]interval, upto int, withNotRun bo
 			sr.Canary = StepCanary{Attempted: cr.Attempted, Succeeded: cr.Succeeded, Failed: cr.Failed, Skipped: cr.Skipped, Aborted: cr.AbortedAtStop, Latency: cr.Latency.Total}
 		}
 		sr.Generator = r.stepGenerator(i, ws)
+		if cfg.isRate() {
+			rw := r.rateWindow(i)
+			sr.Rate = &rw
+			sr.Tunnels, sr.TargetMbps = 0, 0
+			// The rate error rate: failed (incl. generator_backlog) over scheduled.
+			sr.ErrorRate = StepErrorRate{Errors: rw.Failed, Units: rw.Scheduled, Rate: rw.ErrorRate, Max: cfg.MaxErrorRate, Exceeded: rw.ErrorRate > cfg.MaxErrorRate}
+			sr.Errors = rw.Errors
+		}
+		if cfg.isThroughput() {
+			agg, tun := windowThroughput(ws, tunnels)
+			sr.Throughput = &StepThroughput{Aggregate: agg, PerTunnel: tun}
+		}
 		if cfg.isHold() {
 			sr.Probes = &StepProbes{Count: m.probes, Failures: m.probeFailures}
 			if len(m.probeLat) > 0 {
@@ -357,6 +384,9 @@ func (r *Runner) stepGenerator(i int, ws winStats) StepGenerator {
 		h.Steady = ws.tcpEnd.counters.sub(ws.tcpStart.counters)
 	}
 	evaluateGenerator(&h, r.cfg.GenMaxDropRatio, uint64(r.cfg.GenMaxPressures))
+	if r.cfg.isRate() && r.rate != nil { // per step: the step's own scheduling lag
+		applySchedLagRule(&h, r.rate.stats[i].lag, r.cfg.GenMaxSchedLag)
+	}
 	return StepGenerator{Available: h.Available, Counters: h.Steady, PeakTCPMemPages: ws.peakPages,
 		HostCPUBusyPctAvg: busy, StealPctAvg: steal, Suspect: h.Suspect, Reasons: h.Reasons}
 }

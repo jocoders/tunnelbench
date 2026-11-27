@@ -144,6 +144,9 @@ func TestRunMetadataLabelsAndRunObject(t *testing.T) {
 			"max-error-rate": {"0.01", sourcePrompt}, "gen-max-drop-ratio": {"0.0001", sourceDefault}, "gen-max-pressures": {"2", sourceFlag},
 			"steps": {"", sourceNotUsed}, "step-ramp": {"30s", sourceNotUsed}, "step-duration": {"3m", sourceNotUsed},
 			"workload": {"slow", sourceDefault}, "hold-probe-interval": {"30s", sourceNotUsed},
+			"rate": {"0", sourceNotUsed}, "gen-max-sched-lag": {"50ms", sourceNotUsed},
+			"repeat": {"1", sourceDefault}, "repeat-pause": {"1m", sourceNotUsed}, "repeat-max-spread": {"0.2", sourceNotUsed}, "rate-bytes": {"1024", sourceNotUsed}, "rate-max-inflight": {"10000", sourceNotUsed}, "max-p99": {"0s", sourceNotUsed},
+			"max-bytes": {"10000000000", sourceNotUsed}, "min-mbps": {"0", sourceNotUsed}, "saturation-gain": {"0.1", sourceNotUsed},
 			"knee-latency-factor": {"2", sourceNotUsed}, "knee-latency-floor": {"100ms", sourceNotUsed}, "stop-at-knee": {"true", sourceNotUsed},
 			"results-dir": {"", sourceDefault}, "ca-file": {"", sourceDefault},
 		}

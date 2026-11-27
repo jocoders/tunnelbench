@@ -35,6 +35,7 @@ type testProxy struct {
 	authFail int
 
 	frozenBefore atomic.Int64 // unix nanos; tunnels started earlier relay nothing
+	connectDelay atomic.Int64 // nanoseconds to wait before answering a CONNECT
 }
 
 func newTestProxy(t *testing.T, user, pass string) *testProxy {
@@ -92,6 +93,9 @@ func (p *testProxy) handle(c net.Conn) {
 		return
 	}
 	defer up.Close()
+	if d := time.Duration(p.connectDelay.Load()); d > 0 {
+		time.Sleep(d) // a slow proxy handshake
+	}
 	io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
 	p.mu.Lock()
 	p.active[c] = struct{}{}

@@ -1,0 +1,9 @@
+processor	: 0
+vendor_id	: AuthenticAMD
+model name	: AMD EPYC 7B13 64-Core Processor
+flags		: fpu vme sse2 hypervisor lahf_lm
+
+processor	: 1
+vendor_id	: AuthenticAMD
+model name	: AMD EPYC 7B13 64-Core Processor
+flags		: fpu vme sse2 hypervisor lahf_lm

@@ -91,7 +91,10 @@ Optional flags (defaults shown):
 --label key=value   (repeatable, max 20; flags only)
 --steps N1,N2,...  --step-ramp 30s  --step-duration 3m  --knee-latency-factor 2
 --knee-latency-floor 100ms  --stop-at-knee=true   (stepped load; flags only)
---workload slow|hold  --hold-probe-interval 30s
+--repeat 1  --repeat-pause 60s  --repeat-max-spread 0.2
+--workload slow|hold|throughput|rate  --hold-probe-interval 30s  --max-bytes 10GB  --min-mbps X
+--rate N  --rate-bytes 1024  --rate-max-inflight 10000  --max-p99 D
+--saturation-gain 0.1
 ```
 
 `--label` tags a run, e.g. `--label worker=sha256:7ddd… --label exit=nl --label note=after-tcp-tuning`.
@@ -146,6 +149,27 @@ response. If preflight fails, nothing else starts.
 Ctrl+C (or SIGTERM/SIGHUP) closes every tunnel and writes a partial report marked
 `INCOMPLETE`. Press Ctrl+C a second time to exit immediately.
 
+## Repeated runs (`--repeat`)
+
+`--repeat N` (1–10, default 1) runs the same test N times with one set of answers and credentials
+(asked once, kept in memory), pausing `--repeat-pause` between runs (default 60s, 0–30m) so the
+servers recover (TIME_WAIT, buffers, conntrack). With N = 1 nothing changes. Each run is a complete
+normal run with its own preflight, run ID, generator self-check and report files; all runs share a
+`group_id` (same format as `run_id`) in their `run` object, and progress lines show `repeat 2/3`.
+A run whose preflight fails gets a FAIL row and the series continues.
+
+After the last run, `proxy-capacity-<group_id>-summary.{json,txt}` lists every run (run ID,
+status, key metrics) and, per metric, the median, min, max and spread = (max − min) / median.
+Key metrics: slow — achieved Mbit/s, error rate, body stalls, canary p95; hold — average live
+tunnels, probe p95, error rate, abnormal drops; throughput — aggregate p50 Mbit/s; rate —
+completed per second, total-latency p99, error rate; stepped runs of any workload — capacity and
+knee step. A spread above `--repeat-max-spread` (default 0.2) adds an `unstable` note (not a
+failure). The summary carries the labels, tool version and generator host once.
+
+Summary status (and exit code): `INCOMPLETE` if interrupted (the remaining runs are skipped and the
+summary covers the finished ones); `INVALID` if any run is INVALID (rerun on a better bench);
+`FAIL` if any run FAILs; `PASS` only if all runs PASS. Per-run reports keep their own status.
+
 ## Stepped load (`--steps`)
 
 `--steps 10,20,30,40,50` grows the load within one run (2–20 cumulative client counts, strictly
@@ -180,6 +204,72 @@ per-customer criteria, steady state and generator_health are computed over the l
 when it ran and are informational only (their findings appear as warnings). The JSON has a `knee`
 object and a `result`/`result_reasons` per step; the text report shows a `capacity:` line under
 STATUS and a result column in the step table. Non-stepped runs keep their verdict exactly.
+
+## Rate workload (`--workload rate`)
+
+`--workload rate --rate N` is an **open-loop** test: a scheduler starts N new tunnels per second at
+exact times `t0 + i/N`, whatever the proxy does, and never waits for earlier tunnels. Each tunnel
+opens (proxy handshake with auth, or direct), does TLS for https, sends one
+`GET <file URL>` with `Range: bytes=0-<--rate-bytes − 1>` (default 1024 bytes), reads the response and
+closes. `--clients`, `--connections-per-client` and `--mbps-per-client` are not used; on a terminal
+the question `New tunnels per second:` replaces them. The latency canary is not run (every tunnel
+is fresh). The startup period (and each step's ramp) runs at full rate as a warm-up.
+
+- **No coordinated omission**: latency (first byte, total) is measured from the *scheduled* start,
+  so a generator that falls behind cannot hide slow periods; the scheduling lag (actual − scheduled)
+  is reported (p99).
+- **Generator protection**: at `--rate-max-inflight` tunnels in flight (default 10000) a due start
+  is not made and counts as `generator_backlog`, an error: the system is not keeping up.
+- **Attribution**: every tunnel counts in the window its start was scheduled in. When a window or
+  the run ends, its in-flight tunnels get up to 30 s to finish; any still open are closed and counted
+  as failed (`rate_unfinished`).
+- **Metrics** (per phase and per step): scheduled, started, completed, failed per category;
+  completions per second (p50, p10); latency p50/p95/p99/max for TCP connect, proxy handshake, TLS,
+  first byte and total; in-flight min/avg/max; and a Little's-law line such as
+  `avg in-flight 412 ≈ rate 200/s × avg total latency 2.06 s = 412`.
+- **Verdict**: `INVALID`/`INCOMPLETE` as usual; `FAIL` if the error rate (failed incl.
+  `generator_backlog` over scheduled) exceeds `--max-error-rate`, or if the optional `--max-p99`
+  (total latency) is exceeded. Per-customer criteria are not applicable. The result line reads like
+  `rate: 200/s scheduled, 199.8/s completed, total latency p50 41 ms p99 180 ms, errors 0.00%`.
+- **With `--steps`** the step values are tunnels per second (`--steps 50,100,200,400,800`). A step
+  fails on its error rate, on any `generator_backlog`, or when its total-latency p95 exceeds
+  `max(step-1 p95 × --knee-latency-factor, step-1 p95 + --knee-latency-floor)`; it is invalid when the
+  generator was suspect. The capacity is the highest rate with an ok step. A step is judged once its
+  own tunnels have drained (the next step already runs), so `--stop-at-knee` may stop during the
+  next step's ramp.
+- **Scheduling lag**: if the steady scheduling lag p99 exceeds `--gen-max-sched-lag` (default 50ms),
+  the generator self-check marks the generator SUSPECT (`scheduler fell behind: lag p99 180 ms >
+  50 ms`), so the run is `INVALID`; with `--steps` the rule applies per step (that step is invalid).
+- **Generator note**: many short connections leave sockets in `TIME_WAIT` on the generator. When the
+  local ports run out, opens fail as `local_ports_exhausted`. Check `net.ipv4.ip_local_port_range`
+  (the tool warns when it is small) and, for long high-rate runs, use a wide range or several
+  generator hosts.
+
+## Throughput workload (`--workload throughput`)
+
+`--workload throughput` (or `throughput` at the Workload question) finds the maximum Mbit/s through
+the proxy: a few tunnels download the file **unpaced** (no token bucket), re-requesting when a
+download completes, exactly like the slow workload otherwise (the stall timeout still applies).
+Use few tunnels, e.g. `--clients 1 --connections-per-client 8`; `--mbps-per-client` is not used.
+
+- **Data-volume guard**: `--max-bytes` (default `10GB`; `0` = unlimited, with a warning) ends the run
+  as `stopped: byte limit reached` when total payload reaches it. With at least 30 s of steady state
+  the run still gets a verdict; otherwise it is `INCOMPLETE`. On a metered link (monthly quota)
+  every byte through a proxy counts twice: into and out of the exit.
+- **Metrics**: steady-state aggregate Mbit/s per ~1 s sample (p50, p10, max, mean), per-tunnel
+  Mbit/s (p50, p10), time to first byte, errors by category, stalls and total payload.
+- **Verdict**: `INVALID`/`INCOMPLETE` as usual; `FAIL` if the error rate exceeds `--max-error-rate`,
+  if `--min-mbps` is given and the steady p50 is below it, or if no payload was delivered; otherwise
+  `PASS`. The per-customer rate and tunnel criteria are not applicable. The result line always
+  states the measured throughput, e.g. `throughput: p50 187.4 Mbit/s (p10 171.2, max 196.0) over 8 tunnels`.
+- **With `--steps`** (client counts, so tunnels grow) each step reports its p50 aggregate. A step
+  whose p50 grows less than `--saturation-gain` (default 0.1 = 10 %) over the previous step is
+  `saturated` (not a failure), and the report says `throughput saturates at ≈ X Mbit/s from N tunnels`.
+  Steps fail or are invalid only by the error-rate and generator rules; `--stop-at-knee` applies.
+  `--min-mbps` then applies to the best p50 among ok or saturated steps.
+- If the generator's CPU was above 85 % (the self-check still marks it `INVALID`), the report adds a
+  hint to compare with a `--direct` run of the same parameters: the generator's own NIC and CPU are
+  common bottlenecks here.
 
 ## Hold workload (`--workload hold`)
 

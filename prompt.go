@@ -90,7 +90,7 @@ func (p *prompter) collect() (Inputs, error) {
 	if p.workloadSet {
 		in.Workload = p.workload
 	} else if p.tty {
-		if in.Workload, err = ask(p, "Workload [slow/hold] (default slow): ", false, parseWorkload); err != nil {
+		if in.Workload, err = ask(p, "Workload [slow/hold/throughput/rate] (default slow): ", false, parseWorkload); err != nil {
 			return in, fmt.Errorf("workload: %w", err)
 		}
 		p.markAsked(fieldWorkload)
@@ -189,8 +189,12 @@ func parseWorkload(s string) (string, error) {
 		return workloadSlow, nil
 	case workloadHold:
 		return workloadHold, nil
+	case workloadThroughput:
+		return workloadThroughput, nil
+	case workloadRate:
+		return workloadRate, nil
 	}
-	return "", errors.New("workload must be slow or hold")
+	return "", errors.New("workload must be slow, hold, throughput or rate")
 }
 
 func parseMode(s string) (string, error) {
@@ -404,15 +408,27 @@ func (p *prompter) collectWorkload(cfg *Config, set map[string]bool) error {
 			return err
 		}},
 	}
+	if cfg.isRate() {
+		// Rate replaces clients, connections and Mbit/s with one question.
+		rateStep := steps[0]
+		rateStep.flag, rateStep.label, rateStep.def = fieldRate, "New tunnels per second: ", ""
+		rateStep.apply = func(c *Config, s string) error {
+			x, err := parseFloatAnswer(s)
+			c.Rate = x
+			return err
+		}
+		steps = append(steps[:1:1], steps[3:]...)
+		steps[0] = rateStep
+	}
 	for _, st := range steps {
-		if set[st.flag] {
+		if set[st.flag] || (st.flag == fieldRate && cfg.Steps != nil) {
 			continue
 		}
 		if cfg.Steps != nil && (st.flag == fieldDuration || st.flag == fieldStartup) {
 			continue // replaced by --step-ramp / --step-duration
 		}
-		if cfg.Workload == workloadHold && st.flag == fieldMbps {
-			continue // hold downloads nothing
+		if (cfg.Workload == workloadHold || cfg.Workload == workloadThroughput) && st.flag == fieldMbps {
+			continue // hold downloads nothing; throughput is unpaced
 		}
 		label := st.label
 		if st.def != "" {

@@ -233,18 +233,26 @@ type Param struct {
 
 // RunMeta is filled by main (sources, labels) and the runner (identity).
 type RunMeta struct {
-	Labels *LabelSet
-	Flags  map[string]bool // flags given on the command line
-	Asked  map[string]bool // questions answered interactively
-	Host   HostInfo
-	Tool   ToolInfo
+	// GroupID, RepeatIndex and RepeatOf identify a --repeat series (empty
+	// and 0 for a single run).
+	GroupID               string
+	RepeatIndex, RepeatOf int
+	Labels                *LabelSet
+	Flags                 map[string]bool // flags given on the command line
+	Asked                 map[string]bool // questions answered interactively
+	Host                  HostInfo
+	Tool                  ToolInfo
 }
 
 // RunInfo is the JSON "run" object.
 type RunInfo struct {
-	ID         string            `json:"run_id"`
-	Mode       string            `json:"mode"`       // "proxy" or "direct" (control run)
-	Workload   string            `json:"workload"`   // "slow" or "hold"
+	ID       string `json:"run_id"`
+	Mode     string `json:"mode"`     // "proxy" or "direct" (control run)
+	Workload string `json:"workload"` // "slow" or "hold"
+	// GroupID is shared by every run of a --repeat series (omitted for a
+	// single run); Repeat is "i/N".
+	GroupID    string            `json:"group_id,omitempty"`
+	Repeat     string            `json:"repeat,omitempty"`
 	StartedAt  string            `json:"started_at"` // UTC, RFC 3339
 	EndedAt    string            `json:"ended_at"`
 	Tool       ToolInfo          `json:"tool"`
@@ -293,19 +301,42 @@ func runParameters(cfg Config, d *Dialer, m *RunMeta) []Param {
 		p("step-duration", fmtDurationShort(cfg.StepDuration)),
 		p(fieldWorkload, cfg.Workload),
 		p(fieldHoldInterval, fmtDurationShort(cfg.HoldProbeInterval)),
+		p(fieldRate, cfg.Rate),
+		p(fieldGenSchedLag, fmtDurationShort(cfg.GenMaxSchedLag)),
+		p(fieldRateBytes, cfg.RateBytes),
+		p(fieldRateInflight, cfg.RateMaxInflight),
+		p(fieldMaxP99, fmtDurationShort(cfg.MaxP99)),
+		p(fieldMaxBytes, cfg.MaxBytes),
+		p(fieldMinMbps, cfg.MinMbps),
+		p(fieldSatGain, cfg.SaturationGain),
 		p("knee-latency-factor", cfg.KneeLatencyFactor),
 		p("knee-latency-floor", fmtDurationShort(cfg.KneeLatencyFloor)),
 		p("stop-at-knee", cfg.StopAtKnee),
 		p(fieldMaxErrorRate, cfg.MaxErrorRate),
 		p(fieldGenDropRatio, cfg.GenMaxDropRatio),
 		p(fieldGenPressures, cfg.GenMaxPressures),
+		p(fieldRepeat, cfg.Repeat),
+		p(fieldRepeatPause, fmtDurationShort(cfg.RepeatPause)),
+		p(fieldRepeatSpread, cfg.RepeatMaxSpread),
 		p("results-dir", cfg.ResultsDir),
 		p("ca-file", cfg.CAFile),
 	}
 	for i := range params {
 		switch name := params[i].Name; {
-		case cfg.isHold() && name == fieldMbps:
-			params[i].Source = sourceNotUsed // hold downloads nothing
+		case cfg.Repeat <= 1 && (name == fieldRepeatPause || name == fieldRepeatSpread):
+			params[i].Source = sourceNotUsed
+		case cfg.isRate() && (name == fieldClients || name == fieldConns || name == fieldMbps):
+			params[i].Source = sourceNotUsed // the rate workload uses --rate instead
+		case !cfg.isRate() && (name == fieldRate || name == fieldRateBytes || name == fieldRateInflight || name == fieldMaxP99 || name == fieldGenSchedLag):
+			params[i].Source = sourceNotUsed
+		case cfg.isRate() && cfg.Steps != nil && name == fieldRate:
+			params[i].Source = sourceNotUsed // the step values are the rates
+		case (cfg.isHold() || cfg.isThroughput()) && name == fieldMbps:
+			params[i].Source = sourceNotUsed // hold downloads nothing; throughput is unpaced
+		case !cfg.isThroughput() && (name == fieldMaxBytes || name == fieldMinMbps || name == fieldSatGain):
+			params[i].Source = sourceNotUsed
+		case cfg.isThroughput() && cfg.Steps == nil && name == fieldSatGain:
+			params[i].Source = sourceNotUsed
 		case !cfg.isHold() && name == fieldHoldInterval:
 			params[i].Source = sourceNotUsed
 		case cfg.Steps != nil && name == fieldClients:
@@ -342,7 +373,23 @@ func (r *Runner) runInfo(end time.Time) RunInfo {
 		mode = modeDirect
 	}
 	return RunInfo{
-		ID: r.runID, Mode: mode, Workload: r.cfg.Workload, StartedAt: r.t0.UTC().Format(time.RFC3339), EndedAt: end.UTC().Format(time.RFC3339),
+		ID: r.runID, Mode: mode, Workload: r.cfg.Workload, GroupID: m.GroupID, Repeat: repeatLabel(m), StartedAt: r.t0.UTC().Format(time.RFC3339), EndedAt: end.UTC().Format(time.RFC3339),
 		Tool: m.Tool, Host: host, Labels: m.Labels.Map(), Parameters: runParameters(r.cfg, r.d, m),
 	}
+}
+
+func repeatLabel(m *RunMeta) string {
+	if m == nil || m.RepeatOf <= 1 {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", m.RepeatIndex, m.RepeatOf)
+}
+
+// clockTag is the progress-line clock: "[mm:ss]" content, prefixed with
+// "repeat i/N " inside a --repeat series.
+func (r *Runner) clockTag(elapsed time.Duration) string {
+	if l := repeatLabel(r.meta); l != "" {
+		return "repeat " + l + " " + fmtClock(elapsed)
+	}
+	return fmtClock(elapsed)
 }

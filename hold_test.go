@@ -210,7 +210,7 @@ func TestHoldWorkload(t *testing.T) {
 		// collect stops at the hidden password prompt (no real terminal in a
 		// test); everything before it is what this checks.
 		in, _ := pr.collect()
-		wantOrder := "Mode [proxy/direct] (default proxy): Workload [slow/hold] (default slow): Protocol [http/socks5] (default http): Proxy host: "
+		wantOrder := "Mode [proxy/direct] (default proxy): Workload [slow/hold/throughput/rate] (default slow): Protocol [http/socks5] (default http): Proxy host: "
 		if in.Workload != workloadHold || !strings.HasPrefix(out.String(), wantOrder) || !pr.asked[fieldWorkload] {
 			t.Fatalf("workload %q, prompts %q", in.Workload, out.String())
 		}

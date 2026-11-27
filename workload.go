@@ -69,6 +69,7 @@ type slot struct {
 	upSince   time.Time
 	downs     []interval // closed down intervals
 	drops     int
+	bytes     atomic.Int64 // payload of this slot (throughput workload only)
 }
 
 type customer struct {
@@ -129,8 +130,10 @@ type Runner struct {
 	canary    *canary
 	// holdRequest is the hold workload's keep-alive probe (Range: bytes=0-0).
 	holdRequest string
-	t0          time.Time
-	phase       atomic.Int32
+	// rate is the open-loop rate workload's state (nil otherwise).
+	rate  *rateState
+	t0    time.Time
+	phase atomic.Int32
 
 	// mu guards the metrics below AND every phase transition (setPhase), and
 	// is always taken before a slot's mu. Each event reads the phase and
@@ -169,6 +172,7 @@ type Runner struct {
 	// the run starts.
 	meta                           *RunMeta
 	stoppedAtKnee                  bool // stepped: the run ended after the knee step
+	stoppedByteLimit               bool // throughput: --max-bytes reached
 	runID                          string
 	tcpSysctls                     TCPSysctls
 	tcpStart, tcpSteady, tcpEnd    tcpSnapshot
@@ -201,6 +205,18 @@ func newRunner(cfg Config, d *Dialer, out io.Writer) *Runner {
 	for i := range r.wm {
 		r.wm[i].errors = map[string]int64{}
 		r.wins[i].peakPages = -1
+	}
+	if cfg.isRate() { // no customers or slots: an open-loop scheduler instead
+		n := len(r.sched)
+		r.rate = &rateState{winInflight: make([]atomic.Int64, n), winCtx: make([]context.Context, n),
+			winCancel: make([]context.CancelFunc, n), planned: make([]time.Time, n), stats: make([]rateStats, n)}
+		for i, w := range r.sched {
+			r.rate.stats[i] = newRateStats(w.dur)
+		}
+		if d != nil {
+			r.rate.request = d.buildGET(fmt.Sprintf("Range: bytes=0-%d\r\n", cfg.RateBytes-1))
+		}
+		return r
 	}
 	for i := 0; i < cfg.Clients; i++ {
 		r.customers = append(r.customers, &customer{})
@@ -329,6 +345,9 @@ func (r *Runner) liveTotal() int {
 // Run executes startup + steady state and returns the report. Cancelling ctx
 // (Ctrl+C) stops early and yields a partial, INCOMPLETE report.
 func (r *Runner) Run(ctx context.Context, pf *PreflightInfo) *Report {
+	if r.cfg.isRate() {
+		return r.runRate(ctx, pf)
+	}
 	r.tcpSysctls = r.kernel.tcpSysctls()
 	r.tcpStart = r.kernel.tcpSnapshot()
 	r.notePeak(r.tcpStart.memPages, false)
@@ -376,6 +395,12 @@ func (r *Runner) Run(ctx context.Context, pf *PreflightInfo) *Report {
 	} else {
 		r.printStepBanner(0)
 	}
+	var guardC <-chan time.Time // throughput: --max-bytes guard
+	if r.cfg.isThroughput() && r.cfg.MaxBytes > 0 {
+		guard := time.NewTicker(throughputGuardEvery)
+		defer guard.Stop()
+		guardC = guard.C
+	}
 	interrupted := false
 	steadyReached := false
 loop:
@@ -410,6 +435,7 @@ loop:
 			r.setWindow(cur)
 			ws := &r.wins[cur]
 			ws.reached, ws.start = true, now
+			r.throughputMark(cur, now, "start")
 			winTimer.Reset(w.dur)
 			if phaseOfWindow(r.sched, cur) == phaseSteady {
 				r.steadyStart = now
@@ -451,11 +477,18 @@ loop:
 				}
 			}
 			r.printStepBanner(cur)
+		case <-guardC:
+			if r.totalBytes() >= r.cfg.MaxBytes {
+				r.stoppedByteLimit = true
+				fmt.Fprintf(r.out, "--- stopped: byte limit reached (%s of payload; --max-bytes) ---\n", fmtBytes(r.totalBytes()))
+				break loop
+			}
 		case now := <-sampleTick.C:
 			steady := phase(r.phase.Load()) == phaseSteady
 			if steady && now.After(r.steadyStart) {
 				r.takeSample(time.Now())
 			}
+			r.throughputMark(r.ctlWin, time.Now(), "")
 			r.notePeak(r.kernel.tcpMemPages(), steady)
 		case <-progress.C:
 			if time.Since(r.lastT) < r.cfg.ProgressInterval/2 {
@@ -519,6 +552,7 @@ func (r *Runner) endWindow(i int, now time.Time) {
 }
 
 func (r *Runner) endWindowWith(i int, now time.Time, tcp tcpSnapshot) {
+	r.throughputMark(i, now, "end")
 	ws := &r.wins[i]
 	ws.end = now
 	ws.complete = !now.Before(ws.start.Add(r.sched[i].dur))
@@ -634,6 +668,10 @@ func (r *Runner) intervalCanary(iv intervalSample) *canary {
 
 func (r *Runner) printProgress() {
 	iv := r.intervals[len(r.intervals)-1]
+	if r.cfg.isRate() {
+		r.printRateProgress(iv)
+		return
+	}
 	gen := ""
 	if iv.rcvqDropCum > 0 {
 		prev := int64(0)
@@ -681,13 +719,18 @@ func (r *Runner) printProgress() {
 		cc := c.counts()
 		canary = fmt.Sprintf(" | canary ok %d fail %d skip %d", cc.succeeded, cc.failed, cc.skipped)
 	}
+	if r.cfg.isThroughput() {
+		fmt.Fprintf(r.out, "[%s] %-20s tunnels %d/%d | %.2f Mbit/s (unpaced) | errors %d, reconnects %d | payload %s | cpu %.0f%%%s\n",
+			r.clockTag(elapsed), where, iv.live, len(r.slots), float64(total)*8/secs/1e6, iv.errorsCum, iv.reconnCum, fmtBytes(cum), iv.sys.ProcCPUPct, canary+gen)
+		return
+	}
 	if r.cfg.isHold() {
 		fmt.Fprintf(r.out, "[%s] %-20s tunnels %d/%d | hold: probes %d | errors %d, reconnects %d | cpu %.0f%%%s\n",
-			fmtClock(elapsed), where, iv.live, len(r.slots), iv.probesCum, iv.errorsCum, iv.reconnCum, iv.sys.ProcCPUPct, canary+gen)
+			r.clockTag(elapsed), where, iv.live, len(r.slots), iv.probesCum, iv.errorsCum, iv.reconnCum, iv.sys.ProcCPUPct, canary+gen)
 		return
 	}
 	fmt.Fprintf(r.out, "[%s] %-20s tunnels %d/%d | %.2f of %.2f Mbit/s | per-customer min %.2f p50 %.2f max %.2f, below 90%%: %d/%d | errors %d, reconnects %d | payload %s | cpu %.0f%%%s\n",
-		fmtClock(elapsed), where, iv.live, len(r.slots),
+		r.clockTag(elapsed), where, iv.live, len(r.slots),
 		float64(total)*8/secs/1e6, r.cfg.TotalMbps(),
 		rates[0], percentile(rates, 0.5), rates[len(rates)-1], below, len(rates),
 		iv.errorsCum, iv.reconnCum, fmtBytes(cum), iv.sys.ProcCPUPct, canary+gen)
@@ -789,8 +832,14 @@ func (r *Runner) runSlot(ctx context.Context, s *slot) {
 func (r *Runner) download(ctx context.Context, s *slot, conn net.Conn, bo *backoff) (clean bool, err error) {
 	c := r.customers[s.customer]
 	br, cr := newResponseReader(conn, 4096)
-	p := newPacer(r.cfg.BytesPerSecPerTunnel())
-	buf := make([]byte, p.bufSize())
+	var p *pacer
+	var buf []byte
+	if r.cfg.isThroughput() {
+		buf = make([]byte, throughputBufSize) // unpaced: no token bucket
+	} else {
+		p = newPacer(r.cfg.BytesPerSecPerTunnel())
+		buf = make([]byte, p.bufSize())
+	}
 	for n := 0; ; n++ {
 		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		if _, err := io.WriteString(conn, r.d.getRequest); err != nil {
@@ -814,8 +863,14 @@ func (r *Runner) download(ctx context.Context, s *slot, conn net.Conn, bo *backo
 			return false, &benchError{"http_compressed_response", "server sent Content-Encoding " + enc}
 		}
 		bo.reset()
-		if err := pacedCopy(ctx, conn, resp.Body, c, p, buf, r.stallTimeout); err != nil {
-			return false, r.d.classifyBody(err)
+		var cerr error
+		if p == nil {
+			cerr = unpacedCopy(ctx, conn, resp.Body, c, s, buf, r.stallTimeout)
+		} else {
+			cerr = pacedCopy(ctx, conn, resp.Body, c, p, buf, r.stallTimeout)
+		}
+		if cerr != nil {
+			return false, r.d.classifyBody(cerr)
 		}
 		r.recordCompleted()
 		if resp.Close {

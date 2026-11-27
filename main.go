@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -32,6 +33,9 @@ func main() {
 }
 
 func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "inspect" { // read-only host snapshots
+		return runInspect(args[1:], stdout, stderr)
+	}
 	cfg, set, err := parseFlagsSet(args, stdout)
 	if errors.Is(err, flag.ErrHelp) {
 		return exitPass
@@ -75,6 +79,9 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	cfg.Direct = in.Protocol == protoDirect // the flag or the Mode answer
+	if cfg.isThroughput() && cfg.MaxBytes == 0 {
+		fmt.Fprintln(stderr, "warning: --max-bytes 0: the throughput run has no data-volume limit; on a metered link every byte through the proxy counts twice")
+	}
 	if err := cfg.validate(); err != nil {
 		fmt.Fprintf(stderr, "error: %v\nrun with -h for usage\n", err)
 		return exitUsage
@@ -103,6 +110,9 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		stopSignals() // a second Ctrl+C now terminates immediately
 	}()
 
+	if cfg.Repeat > 1 {
+		return runRepeat(ctx, cfg, d, RunMeta{Labels: cfg.Labels, Flags: set, Asked: asked, Host: hostInfo(), Tool: toolInfo()}, stdout, stderr)
+	}
 	if d.direct {
 		fmt.Fprintln(stdout, "preflight: connecting directly to the file server (no proxy) and fetching the first 64 KiB ...")
 	} else {
@@ -205,27 +215,61 @@ func printSummary(out io.Writer, cfg Config, d *Dialer) {
 		steady = cfg.TotalBytesPerSec() * cfg.StepDuration.Seconds()
 		startup = 0
 	}
-	if cfg.isHold() {
-		durationLine += fmt.Sprintf("; workload hold: tunnels kept open with a Range: bytes=0-0 probe every %s, no download", cfg.HoldProbeInterval)
-	}
-	fmt.Fprintf(out, `
-%s
-  proxy                      %s
-  test file                  %s
-  virtual customers          %d  (synthetic groups sharing ONE proxy access, not separate customers or exit IPs)
-  connections per customer   %d  -> total tunnels %d
-  payload rate per customer  %.3f Mbit/s = %.0f B/s total across its tunnels (%.1f B/s per tunnel)
-  payload rate total         %.3f Mbit/s = %.0f B/s
-  duration                   %s
-  approx payload volume      %s during steady state (+ about %s during startup)
-  latency canary             steady state only: 1 extra tunnel, fresh %s tunnel + %d-byte range GET every %s (not counted as workload)
-  results directory          %s
 
-`, title, proxyLine, d.ep.DisplayURL,
-		cfg.Clients, cfg.ConnsPerClient, cfg.TotalTunnels(),
-		cfg.MbpsPerClient, cfg.BytesPerSecPerClient(), cfg.BytesPerSecPerTunnel(),
-		cfg.TotalMbps(), cfg.TotalBytesPerSec(),
-		durationLine, fmtBytes(int64(steady)), fmtBytes(int64(startup)), handshakeLabel(d.protocol()), canaryBytes, canaryInterval, cfg.ResultsDir)
+	// Rows that apply to the selected workload only: the paced payload rate
+	// and expected volume come from --mbps-per-client, which hold and
+	// throughput do not use.
+	var rows [][2]string
+	row := func(label, format string, a ...any) { rows = append(rows, [2]string{label, fmt.Sprintf(format, a...)}) }
+	row("proxy", "%s", proxyLine)
+	row("test file", "%s", d.ep.DisplayURL)
+	if !cfg.isRate() {
+		row("virtual customers", "%d  (synthetic groups sharing ONE proxy access, not separate customers or exit IPs)", cfg.Clients)
+		row("connections per customer", "%d  -> total tunnels %d", cfg.ConnsPerClient, cfg.TotalTunnels())
+	}
+	switch {
+	case cfg.isRate():
+		rate := fmtRate(cfg.Rate) + " new tunnels/s"
+		if cfg.Steps != nil {
+			rate = "steps " + cfg.Steps.String() + " new tunnels/s"
+		}
+		row("workload", "rate (open loop): %s at exact times; each opens, GETs %d bytes (Range), closes", rate, cfg.RateBytes)
+		row("in-flight cap", "%d (a start due at the cap is not made: generator_backlog)", cfg.RateMaxInflight)
+		row("duration", "%s (startup is a full-rate warm-up)", durationLine)
+	case cfg.isHold():
+		row("workload", "hold: tunnels kept open with a Range: bytes=0-0 probe every %s, no download", cfg.HoldProbeInterval)
+		row("duration", "%s", durationLine)
+	case cfg.isThroughput():
+		guard := "UNLIMITED (--max-bytes 0)"
+		if cfg.MaxBytes > 0 {
+			guard = fmtBytes(cfg.MaxBytes) + " of payload, then the run stops"
+		}
+		row("workload", "throughput: unpaced downloads, as fast as each tunnel delivers")
+		row("duration", "%s", durationLine)
+		row("data-volume guard", "%s", guard)
+		row("", "note: on a metered link (monthly quota) every byte through a proxy counts twice (into and out of the exit)")
+	default:
+		row("payload rate per customer", "%.3f Mbit/s = %.0f B/s total across its tunnels (%.1f B/s per tunnel)",
+			cfg.MbpsPerClient, cfg.BytesPerSecPerClient(), cfg.BytesPerSecPerTunnel())
+		row("payload rate total", "%.3f Mbit/s = %.0f B/s", cfg.TotalMbps(), cfg.TotalBytesPerSec())
+		row("duration", "%s", durationLine)
+		row("approx payload volume", "%s during steady state (+ about %s during startup)", fmtBytes(int64(steady)), fmtBytes(int64(startup)))
+	}
+	if cfg.isRate() {
+		row("latency canary", "not run (every rate tunnel is fresh)")
+	} else {
+		row("latency canary", "steady state only: 1 extra tunnel, fresh %s tunnel + %d-byte range GET every %s (not counted as workload)",
+			handshakeLabel(d.protocol()), canaryBytes, canaryInterval)
+	}
+	row("results directory", "%s", cfg.ResultsDir)
+
+	var b strings.Builder
+	b.WriteString("\n" + title + "\n")
+	for _, r := range rows {
+		fmt.Fprintf(&b, "  %-27s%s\n", r[0], r[1])
+	}
+	b.WriteString("\n")
+	fmt.Fprint(out, b.String())
 }
 
 // protocolName is the short protocol name for human-readable output.

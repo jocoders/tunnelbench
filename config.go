@@ -59,6 +59,15 @@ type Config struct {
 	// (tunnels kept open and idle with keep-alive probes).
 	Workload          string
 	HoldProbeInterval time.Duration // --hold-probe-interval (hold only)
+	// Throughput workload (flags only).
+	MaxBytes       int64   // --max-bytes: stop at this total payload; 0 = unlimited
+	MinMbps        float64 // --min-mbps: optional FAIL threshold on the steady p50; 0 = not given
+	SaturationGain float64 // --saturation-gain: stepped; a step growing less is "saturated"
+	// Rate workload (flags only, except Rate, which a terminal user is asked).
+	Rate            float64       // --rate: new tunnels per second
+	RateBytes       int           // --rate-bytes: Range GET size per tunnel
+	RateMaxInflight int           // --rate-max-inflight: generator protection cap
+	MaxP99          time.Duration // --max-p99: optional FAIL threshold on the total-latency p99
 	// Direct is the --direct control mode: no proxy at all. When the flag is
 	// absent, a terminal user is asked (Mode [proxy/direct]).
 	Direct bool
@@ -66,8 +75,13 @@ type Config struct {
 	// which keeps Config comparable.
 	Labels *LabelSet
 	// Generator self-check limits (flags only, never asked).
-	GenMaxDropRatio float64 // steady TCPRcvQDrop / InSegs above this is SUSPECT
-	GenMaxPressures int     // steady TCPMemoryPressures above this is SUSPECT
+	GenMaxDropRatio float64       // steady TCPRcvQDrop / InSegs above this is SUSPECT
+	GenMaxPressures int           // steady TCPMemoryPressures above this is SUSPECT
+	GenMaxSchedLag  time.Duration // rate: steady scheduling lag p99 above this is SUSPECT
+	// --repeat series (flags only).
+	Repeat          int           // runs in the series (1 = a single run)
+	RepeatPause     time.Duration // pause between runs
+	RepeatMaxSpread float64       // a metric spread above this gets an "unstable" note
 	// Protocol is protoHTTP or protoSOCKS5, or "" when --protocol was not
 	// given (the prompt then asks on a terminal and defaults to http).
 	Protocol string
@@ -76,7 +90,15 @@ type Config struct {
 	MaxErrorRate float64
 }
 
-func (c Config) TotalTunnels() int { return c.Clients * c.ConnsPerClient }
+// TotalTunnels is the most tunnels open at once: clients x connections, or
+// the in-flight cap for the rate workload (used by the open-files and
+// TCP-memory checks).
+func (c Config) TotalTunnels() int {
+	if c.isRate() {
+		return c.RateMaxInflight
+	}
+	return c.Clients * c.ConnsPerClient
+}
 
 // BytesPerSecPerClient converts decimal network units:
 // 1 Mbit/s = 1,000,000 bit/s = 125,000 bytes/s, so 3 Mbit/s = 375,000 B/s.
@@ -131,9 +153,32 @@ options:
                                and step 1's p95 plus --knee-latency-floor (default 2, range 1-100)
   --knee-latency-floor D       stepped: see --knee-latency-factor (default 100ms, at most 1m)
   --stop-at-knee=true|false    stepped: end the run right after the first step that is not ok (default true)
-  --workload slow|hold         slow: paced downloads (default); hold: open the tunnels and keep them mostly
+  --workload slow|hold|throughput|rate
+                               slow: paced downloads (default); hold: open the tunnels and keep them mostly
                                idle with a tiny keep-alive probe, to measure connection capacity and idle-
-                               tunnel survival (asked on a terminal when omitted; --mbps-per-client unused)
+                               tunnel survival; throughput: a few tunnels download unpaced to find the
+                               maximum Mbit/s, e.g. --clients 1 --connections-per-client 8 (asked on a
+                               terminal when omitted; --mbps-per-client unused in hold and throughput)
+  --rate N                     rate workload (open loop): start N new tunnels per second at exact times,
+                               whatever the proxy does; each opens, GETs --rate-bytes with Range, closes.
+                               --clients, --connections-per-client and --mbps-per-client are not used;
+                               with --steps the step values are tunnels per second (asked on a terminal)
+  --rate-bytes N               rate: bytes requested per tunnel (default 1024)
+  --rate-max-inflight N        rate: generator protection; a start due at this many in-flight tunnels is
+                               not made and counts as generator_backlog (default 10000)
+  --max-p99 D                  rate: FAIL when the steady total-latency p99 exceeds D (optional)
+  --repeat N                   run the same test N times (1-10, default 1) with one set of answers and
+                               credentials, then write a summary with medians (proxy-capacity-<group>-summary)
+  --repeat-pause D             pause between repeated runs so servers recover (default 60s, 0-30m)
+  --repeat-max-spread X        summary: a metric whose (max - min) / median exceeds X is noted unstable
+                               (default 0.2; a note, not a failure)
+  --gen-max-sched-lag D        rate: the generator is SUSPECT (status INVALID) when the scheduling lag p99
+                               exceeds D: it could not keep the schedule (default 50ms; per step with --steps)
+  --max-bytes SIZE             throughput: stop when total payload reaches SIZE, e.g. 10GB, 500MB
+                               (default 10GB; 0 = unlimited). A proxy's metered exit counts every byte twice
+  --min-mbps X                 throughput: FAIL when the steady p50 aggregate is below X Mbit/s (optional)
+  --saturation-gain X          throughput with --steps: a step whose p50 grows less than X over the previous
+                               step is "saturated" (default 0.1 = 10%)
   --hold-probe-interval D      hold: probe each tunnel every D with Range: bytes=0-0 (default 30s, 100ms-1h)
   --direct                     control run: the same workload straight to the file server, no proxy and no
                                credentials (asked as "Mode" on a terminal when omitted); run it first to
@@ -147,6 +192,9 @@ options:
                                to 200 printable chars), e.g. --label exit=nl --label note=after-tcp-tuning.
                                WARNING: labels are written to the reports in plain text; never put credentials there
   --max-error-rate X           highest steady-state error rate a passing run may have, 0 <= X < 1 (default 0.005)
+
+Host snapshots (read-only, Linux): proxy-capacity inspect static --role worker
+  (see proxy-capacity inspect --help)
 
 examples:
   ./proxy-capacity --clients 30
@@ -189,10 +237,22 @@ func parseFlagsSet(args []string, out io.Writer) (Config, map[string]bool, error
 	fs.Float64Var(&cfg.MaxErrorRate, "max-error-rate", defaultMaxErrorRate, "")
 	fs.Float64Var(&cfg.GenMaxDropRatio, "gen-max-drop-ratio", defaultGenMaxDropRatio, "")
 	fs.IntVar(&cfg.GenMaxPressures, "gen-max-pressures", defaultGenMaxPressures, "")
+	fs.DurationVar(&cfg.GenMaxSchedLag, "gen-max-sched-lag", defaultGenMaxSchedLag, "")
+	fs.IntVar(&cfg.Repeat, "repeat", 1, "")
+	fs.DurationVar(&cfg.RepeatPause, "repeat-pause", defaultRepeatPause, "")
+	fs.Float64Var(&cfg.RepeatMaxSpread, "repeat-max-spread", defaultRepeatMaxSpread, "")
 	fs.Var(labelFlag{&cfg.Labels}, "label", "")
 	fs.BoolVar(&cfg.Direct, "direct", false, "")
 	fs.StringVar(&cfg.Workload, "workload", workloadSlow, "")
 	fs.DurationVar(&cfg.HoldProbeInterval, "hold-probe-interval", defaultHoldProbeInterval, "")
+	cfg.MaxBytes = defaultMaxBytes
+	fs.Var(byteSizeFlag{&cfg.MaxBytes}, "max-bytes", "")
+	fs.Float64Var(&cfg.MinMbps, "min-mbps", 0, "")
+	fs.Float64Var(&cfg.SaturationGain, "saturation-gain", defaultSaturationGain, "")
+	fs.Float64Var(&cfg.Rate, "rate", 0, "")
+	fs.IntVar(&cfg.RateBytes, "rate-bytes", defaultRateBytes, "")
+	fs.IntVar(&cfg.RateMaxInflight, "rate-max-inflight", defaultRateMaxInflight, "")
+	fs.DurationVar(&cfg.MaxP99, "max-p99", 0, "")
 	fs.Var(stepsFlag{&cfg.Steps}, "steps", "")
 	fs.DurationVar(&cfg.StepRamp, "step-ramp", defaultStepRamp, "")
 	fs.DurationVar(&cfg.StepDuration, "step-duration", defaultStepDuration, "")
@@ -251,6 +311,16 @@ func parseFlagsSet(args []string, out io.Writer) (Config, map[string]bool, error
 	if set[fieldHoldInterval] && set[fieldWorkload] && cfg.Workload != workloadHold {
 		return cfg, set, errors.New("--hold-probe-interval needs --workload hold")
 	}
+	for _, f := range []string{fieldRate, fieldRateBytes, fieldRateInflight, fieldMaxP99, fieldGenSchedLag} {
+		if set[f] && set[fieldWorkload] && cfg.Workload != workloadRate {
+			return cfg, set, fmt.Errorf("--%s needs --workload rate", f)
+		}
+	}
+	for _, f := range []string{fieldMaxBytes, fieldMinMbps, fieldSatGain} {
+		if set[f] && set[fieldWorkload] && cfg.Workload != workloadThroughput {
+			return cfg, set, fmt.Errorf("--%s needs --workload throughput", f)
+		}
+	}
 	if cfg.Direct && set[fieldProtocol] {
 		return cfg, set, errors.New("--protocol cannot be combined with --direct (a direct control run uses no proxy)")
 	}
@@ -286,13 +356,44 @@ const (
 	fieldGenPressures = "gen-max-pressures"
 	fieldWorkload     = "workload"
 	fieldHoldInterval = "hold-probe-interval"
+	fieldMaxBytes     = "max-bytes"
+	fieldMinMbps      = "min-mbps"
+	fieldSatGain      = "saturation-gain"
+	fieldRate         = "rate"
+	fieldGenSchedLag  = "gen-max-sched-lag"
+	fieldRepeat       = "repeat"
+	fieldRepeatPause  = "repeat-pause"
+	fieldRepeatSpread = "repeat-max-spread"
+	fieldRateBytes    = "rate-bytes"
+	fieldRateInflight = "rate-max-inflight"
+	fieldMaxP99       = "max-p99"
 )
 
-var allFields = []string{fieldClients, fieldConns, fieldMbps, fieldDuration, fieldStartup, fieldProgress, fieldProtocol, fieldMaxErrorRate, fieldGenDropRatio, fieldGenPressures, fieldWorkload, fieldHoldInterval}
+var allFields = []string{fieldClients, fieldConns, fieldMbps, fieldDuration, fieldStartup, fieldProgress, fieldProtocol, fieldMaxErrorRate, fieldGenDropRatio, fieldGenPressures, fieldWorkload, fieldHoldInterval, fieldMinMbps, fieldSatGain, fieldRate, fieldRateBytes, fieldRateInflight, fieldMaxP99, fieldGenSchedLag, fieldRepeat, fieldRepeatPause, fieldRepeatSpread}
 
 // fieldError validates one field independently of every other field.
 func (c Config) fieldError(name string) error {
+	if c.isRate() && (name == fieldClients || name == fieldConns || name == fieldMbps) {
+		return nil // not used by the rate workload
+	}
 	switch name {
+	case fieldRate:
+		// With --steps the step values are the rates (tunnels per second).
+		if c.isRate() && c.Steps == nil && !(c.Rate > 0 && c.Rate <= maxRate) {
+			return fmt.Errorf("--rate is required for the rate workload: new tunnels per second, more than 0 and at most %d", maxRate)
+		}
+	case fieldRateBytes:
+		if c.RateBytes < 1 || c.RateBytes > maxRateBytes {
+			return fmt.Errorf("--rate-bytes must be from 1 to %d", maxRateBytes)
+		}
+	case fieldRateInflight:
+		if c.RateMaxInflight < 1 || c.RateMaxInflight > maxRateInflight {
+			return fmt.Errorf("--rate-max-inflight must be from 1 to %d", maxRateInflight)
+		}
+	case fieldMaxP99:
+		if c.MaxP99 < 0 || c.MaxP99 > time.Hour {
+			return errors.New("--max-p99 must be a duration from 0 to 1h, such as 500ms")
+		}
 	case fieldClients:
 		switch {
 		case c.Clients <= 0:
@@ -337,8 +438,16 @@ func (c Config) fieldError(name string) error {
 			return errors.New("--protocol must be http or socks5")
 		}
 	case fieldWorkload:
-		if c.Workload != workloadSlow && c.Workload != workloadHold {
-			return errors.New("--workload must be slow or hold")
+		if c.Workload != workloadSlow && c.Workload != workloadHold && c.Workload != workloadThroughput && c.Workload != workloadRate {
+			return errors.New("--workload must be slow, hold, throughput or rate")
+		}
+	case fieldMinMbps:
+		if math.IsNaN(c.MinMbps) || math.IsInf(c.MinMbps, 0) || c.MinMbps < 0 || c.MinMbps > 1e6 {
+			return errors.New("--min-mbps must be a number from 0 to 1000000 (Mbit/s)")
+		}
+	case fieldSatGain:
+		if !(c.SaturationGain >= 0 && c.SaturationGain < 10) {
+			return errors.New("--saturation-gain must be a fraction from 0 up to (not including) 10, such as 0.1")
 		}
 	case fieldHoldInterval:
 		if c.HoldProbeInterval < 100*time.Millisecond || c.HoldProbeInterval > time.Hour {
@@ -347,6 +456,22 @@ func (c Config) fieldError(name string) error {
 	case fieldGenDropRatio:
 		if !(c.GenMaxDropRatio >= 0 && c.GenMaxDropRatio < 1) {
 			return errors.New("--gen-max-drop-ratio must be a fraction from 0 up to (not including) 1, such as 0.0001")
+		}
+	case fieldRepeat:
+		if c.Repeat < 1 || c.Repeat > maxRepeat {
+			return fmt.Errorf("--repeat must be from 1 to %d", maxRepeat)
+		}
+	case fieldRepeatPause:
+		if c.RepeatPause < 0 || c.RepeatPause > 30*time.Minute {
+			return errors.New("--repeat-pause must be a duration from 0 to 30m, such as 60s")
+		}
+	case fieldRepeatSpread:
+		if !(c.RepeatMaxSpread >= 0 && c.RepeatMaxSpread <= 100) {
+			return errors.New("--repeat-max-spread must be a number from 0 to 100, such as 0.2")
+		}
+	case fieldGenSchedLag:
+		if c.GenMaxSchedLag <= 0 || c.GenMaxSchedLag > time.Minute {
+			return errors.New("--gen-max-sched-lag must be a duration above 0 and at most 1m, such as 50ms")
 		}
 	case fieldGenPressures:
 		if c.GenMaxPressures < 0 {
@@ -385,7 +510,7 @@ func (c Config) crossFieldError() error {
 	switch {
 	case c.TotalTunnels() > maxTotalTunnels:
 		return fmt.Errorf("total tunnels (clients x connections-per-client) must be at most %d", maxTotalTunnels)
-	case c.Workload != workloadHold && c.BytesPerSecPerTunnel() < 1: // hold sends no payload
+	case c.Workload == workloadSlow && c.BytesPerSecPerTunnel() < 1: // only slow is paced
 		return errors.New("per-tunnel rate is below 1 byte/s; raise --mbps-per-client or lower --connections-per-client")
 	}
 	return nil

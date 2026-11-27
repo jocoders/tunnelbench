@@ -16,13 +16,14 @@ import (
 
 func TestDirectControlRun(t *testing.T) {
 	t.Run("questions: no proxy question in direct mode", func(t *testing.T) {
-		// Terminal, no --direct: Mode first, then only the file URL.
+		// Terminal, no --direct: Mode, then Workload (Enter = slow), then only
+		// the file URL; no proxy question.
 		cfg, set, err := parseFlagsSet([]string{"--clients", "3"}, io.Discard)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		p := &prompter{in: bufio.NewReader(strings.NewReader("direct\nhttp://203.0.113.10:8080/f.bin\n\n\n\n\n\n")), out: &out, tty: true}
+		p := &prompter{in: bufio.NewReader(strings.NewReader("direct\n\nhttp://203.0.113.10:8080/f.bin\n\n\n\n\n\n")), out: &out, tty: true}
 		in, err := p.collect()
 		if err != nil {
 			t.Fatal(err)
@@ -30,7 +31,7 @@ func TestDirectControlRun(t *testing.T) {
 		if err := p.collectWorkload(&cfg, set); err != nil {
 			t.Fatal(err)
 		}
-		want := "Mode [proxy/direct] (default proxy): Test file URL: " +
+		want := "Mode [proxy/direct] (default proxy): Workload [slow/hold/throughput/rate] (default slow): Test file URL: " +
 			"Connections per client (default 50): Mbit/s per client (default 3): Steady-state duration (default 20m): " +
 			"Startup period (default 30s): Max steady-state error rate (fraction) (default 0.005): "
 		if out.String() != want {
@@ -41,20 +42,35 @@ func TestDirectControlRun(t *testing.T) {
 				t.Errorf("direct mode asked %q", q)
 			}
 		}
-		if in.Protocol != protoDirect || in.ProxyHost != "" || in.Username != "" || in.Password != "" || !p.asked[fieldDirect] {
+		if in.Protocol != protoDirect || in.ProxyHost != "" || in.Username != "" || in.Password != "" || !p.asked[fieldDirect] ||
+			in.Workload != workloadSlow || !p.asked[fieldWorkload] {
 			t.Fatalf("inputs %+v asked %v", in, p.asked)
 		}
 
 		// --direct skips the Mode question, on a terminal and with piped input.
+		// A terminal still gets the Workload question (no --workload); piped
+		// input reads only the URL line.
 		for _, tty := range []bool{true, false} {
 			var out bytes.Buffer
-			p := &prompter{in: bufio.NewReader(strings.NewReader("http://203.0.113.10/f.bin\nLEFTOVER\n")), out: &out, tty: tty, directSet: true, direct: true}
+			input, wantOut := "http://203.0.113.10/f.bin\nLEFTOVER\n", "Test file URL: "
+			if tty {
+				input, wantOut = "hold\n"+input, "Workload [slow/hold/throughput/rate] (default slow): Test file URL: "
+			}
+			p := &prompter{in: bufio.NewReader(strings.NewReader(input)), out: &out, tty: tty, directSet: true, direct: true}
 			in, err := p.collect()
-			if err != nil || in.Protocol != protoDirect || out.String() != "Test file URL: " {
+			if err != nil || in.Protocol != protoDirect || out.String() != wantOut {
 				t.Fatalf("tty=%v --direct: %q %+v %v", tty, out.String(), in, err)
 			}
 			if rest, _ := io.ReadAll(p.in); string(rest) != "LEFTOVER\n" {
 				t.Fatalf("tty=%v: read %q too much", tty, rest)
+			}
+			if wantWorkload := map[bool]string{true: workloadHold, false: workloadSlow}[tty]; in.Workload != wantWorkload {
+				t.Fatalf("tty=%v: workload %q, want %q", tty, in.Workload, wantWorkload)
+			}
+			for _, q := range []string{"Mode", "Protocol", "Proxy host", "Proxy port", "username", "password"} {
+				if strings.Contains(out.String(), q) {
+					t.Errorf("tty=%v --direct asked %q", tty, q)
+				}
 			}
 		}
 		// Piped input without --direct: proxy mode, the five original lines, no Mode question.
@@ -118,7 +134,7 @@ func TestDirectControlRun(t *testing.T) {
 
 	t.Run("short direct run passes and reports a control run", func(t *testing.T) {
 		fs := newFileServer(t, 1<<20, false)
-		u, _ := url.Parse(fs.url("/slow.bin"))
+		u, _ := url.Parse(fs.url("/file.bin")) // tool-paced: no near-threshold server rate
 		d, err := newDialer(Inputs{Protocol: protoDirect, FileURL: u}, "")
 		if err != nil {
 			t.Fatal(err)

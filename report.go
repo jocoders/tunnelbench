@@ -58,6 +58,10 @@ type Report struct {
 	// Steps is present only for a stepped run (--steps): one entry per step
 	// whose measurement window began, measurement window only.
 	Steps []StepReport `json:"steps,omitempty"`
+	// Rate is present only for the rate workload.
+	Rate *RateReport `json:"rate,omitempty"`
+	// Throughput is present only for the throughput workload.
+	Throughput *ThroughputReport `json:"throughput,omitempty"`
 	// Hold is present only for the hold workload.
 	Hold *HoldReport `json:"hold,omitempty"`
 	// Knee is present only for a stepped run: knee detection and capacity.
@@ -322,7 +326,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 			missing += x
 		}
 		p.MissingTunnelSeconds = round3(missing.Seconds())
-		if d := win.to.Sub(win.from); d > 0 {
+		if d := win.to.Sub(win.from); d > 0 && total > 0 { // no slots in the rate workload
 			p.TunnelAvailabilityPct = round3(100 * (1 - missing.Seconds()/(float64(total)*d.Seconds())))
 		}
 	}
@@ -363,7 +367,8 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 	*crit = CriteriaReport{
 		ThresholdFraction: passThreshold, WindowSeconds: r.window.Seconds(), SamplingResolutionS: r.resolution.Seconds(),
 		DeficitLimitSeconds: r.deficitLimit.Seconds(), DeficitBelowLive: round3(passThreshold * float64(cfg.ConnsPerClient)),
-		NotEvaluated: []string{}, Violations: []Violation{}, MaxErrorRate: cfg.MaxErrorRate, ThroughputApplicable: !cfg.isHold(),
+		NotEvaluated: []string{}, Violations: []Violation{}, MaxErrorRate: cfg.MaxErrorRate, ThroughputApplicable: !cfg.isHold() && !cfg.isThroughput(),
+		CustomerCriteriaApplicable: !cfg.isThroughput(),
 	}
 	if hasSteady {
 		// See CriteriaReport for the formula. Every error has a unit: a
@@ -385,10 +390,13 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 		}
 		crit.ErrorRateExceeded = crit.ErrorRate > cfg.MaxErrorRate
 	}
-	if hasSteady && steadySecs > 0 {
+	if hasSteady && steadySecs > 0 && !cfg.isRate() { // rate has no customers or slots
 		crit.WindowEvaluated = steadyDur >= r.window && crit.ThroughputApplicable
 		crit.DeficitEvaluated = steadyDur >= r.deficitLimit
-		if !crit.ThroughputApplicable {
+		if cfg.isThroughput() {
+			crit.NotEvaluated = append(crit.NotEvaluated,
+				"per-customer rate and tunnel criteria: not applicable to the throughput workload (see the throughput result and --min-mbps)")
+		} else if !crit.ThroughputApplicable {
 			crit.NotEvaluated = append(crit.NotEvaluated,
 				"throughput criteria (average payload rate, worst-window rate, aggregate payload): not applicable to the hold workload")
 		} else if !crit.WindowEvaluated {
@@ -438,7 +446,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 			if ratio < passThreshold && crit.ThroughputApplicable {
 				violate(critAvgRate, mbps, rateThr, "Mbit/s", nil)
 			}
-			if avgLive < passThreshold*k {
+			if avgLive < passThreshold*k && crit.CustomerCriteriaApplicable {
 				violate(critAvgTunnels, avgLive, passThreshold*k, "live tunnels", nil)
 			}
 			if crit.WindowEvaluated {
@@ -450,7 +458,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 					}
 				}
 			}
-			if crit.DeficitEvaluated && live.longest >= r.deficitLimit {
+			if crit.DeficitEvaluated && live.longest >= r.deficitLimit && crit.CustomerCriteriaApplicable {
 				violate(critDeficit, live.longest.Seconds(), r.deficitLimit.Seconds(), "seconds", c.LongestDeficitStartS)
 			}
 			c.Sustained = len(c.FailedCriteria) == 0
@@ -501,6 +509,9 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 		}
 		var sum int64
 		minC := math.Inf(1)
+		if len(iv.delta) == 0 { // rate workload: no customers
+			minC = 0
+		}
 		for _, b := range iv.delta {
 			sum += b
 			minC = math.Min(minC, float64(b)*8/secs/1e6)
@@ -523,11 +534,25 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 	if cfg.Steps != nil {
 		rep.Steps = r.stepReports(slotDowns)
 	}
+	if cfg.isRate() {
+		r.applyRateCriteria(rep)
+	}
 	rep.Status, rep.Reasons, rep.Warnings = verdict(rep, hasSteady)
-	if cfg.Steps == nil {
-		applyGeneratorVerdict(rep)
-	} else {
+	switch {
+	case cfg.Steps != nil:
 		r.applySteppedVerdict(rep, interrupted, hasSteady)
+		if cfg.isThroughput() {
+			r.applySteppedThroughput(rep)
+		}
+	case cfg.isRate():
+		rep.Status, rep.Reasons = rateStatus(rep, interrupted, hasSteady, cfg.MaxErrorRate, float64(cfg.MaxP99)/float64(time.Millisecond))
+		applyGeneratorVerdict(rep)
+	case cfg.isThroughput():
+		rep.Throughput = r.throughputReport(rep)
+		rep.Status, rep.Reasons = throughputStatus(rep, interrupted, hasSteady, r.stoppedByteLimit, steadySecs, cfg.MinMbps)
+		applyGeneratorVerdict(rep)
+	default:
+		applyGeneratorVerdict(rep)
 	}
 	return rep
 }
@@ -799,6 +824,9 @@ func (r *Runner) generatorHealth(hasSteady bool, g GeneratorReport) GeneratorHea
 		h.TCPInUseAtEnd = r.tcpEnd.inUse
 	}
 	evaluateGenerator(&h, r.cfg.GenMaxDropRatio, uint64(r.cfg.GenMaxPressures))
+	if r.cfg.isRate() && r.rate != nil {
+		applySchedLagRule(&h, r.rate.stats[len(r.sched)-1].lag, r.cfg.GenMaxSchedLag)
+	}
 	return h
 }
 
@@ -832,4 +860,44 @@ func (r *Runner) applySteppedVerdict(rep *Report, interrupted, hasSteady bool) {
 		rep.Criteria.NotEvaluated = append(rep.Criteria.NotEvaluated, note)
 	}
 	rep.Status, rep.Reasons = steppedStatus(k, interrupted)
+}
+
+// applySteppedThroughput adds the throughput section of a stepped
+// throughput run: --min-mbps applies to the best p50 among ok or saturated
+// steps, and a byte-limit stop is named in the reasons.
+func (r *Runner) applySteppedThroughput(rep *Report) {
+	t := r.throughputReport(rep)
+	if rep.Knee != nil {
+		t.Saturation = rep.Knee.Saturation
+	}
+	rep.Throughput = t
+	if r.stoppedByteLimit {
+		rep.Reasons = append(rep.Reasons, fmt.Sprintf("stopped: byte limit reached (%s); later steps were not run", fmtBytes(r.cfg.MaxBytes)))
+	}
+	if r.cfg.MinMbps > 0 && rep.Status == statusPass {
+		best := 0.0
+		for _, s := range rep.Steps {
+			if s.Throughput != nil && (s.Result == stepOK || s.Result == stepSaturated) {
+				best = math.Max(best, s.Throughput.Aggregate.P50)
+			}
+		}
+		if best < r.cfg.MinMbps {
+			rep.Status = statusFail
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("best step p50 aggregate %.1f Mbit/s < --min-mbps %.1f", best, r.cfg.MinMbps))
+		}
+	}
+}
+
+// applyRateCriteria fills the rate section and puts the rate error rate
+// (failed incl. generator_backlog over scheduled) into the criteria, whose
+// per-customer parts do not apply. The caller holds r.mu.
+func (r *Runner) applyRateCriteria(rep *Report) {
+	rep.Rate = r.rateReport()
+	c := &rep.Criteria
+	c.ThroughputApplicable, c.CustomerCriteriaApplicable, c.WindowEvaluated, c.DeficitEvaluated = false, false, false, false
+	s := rep.Rate.Steady
+	c.ErrorRateErrors, c.ErrorRateUnits, c.ErrorRateCarried, c.ErrorRateProbes = s.Failed, s.Scheduled, 0, 0
+	c.ErrorRate, c.ErrorRateExceeded = s.ErrorRate, s.ErrorRate > r.cfg.MaxErrorRate
+	c.NotEvaluated = []string{"per-customer rate and tunnel criteria: not applicable to the rate workload (error rate = failed incl. generator_backlog over scheduled)"}
+	rep.Canary.Description = "not run: every rate tunnel is a fresh tunnel"
 }

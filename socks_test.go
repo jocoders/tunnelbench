@@ -542,7 +542,7 @@ func TestSOCKS5WorkloadPreflightAndCanary(t *testing.T) {
 	sp := newTestSOCKSProxy(t, testUser, testPass)
 	hp := newTestProxy(t, testUser, testPass) // must see no traffic at all
 	fs := newFileServer(t, 1<<20, false)
-	d := socksDialer(t, sp, fs.url("/slow.bin"), "")
+	d := socksDialer(t, sp, fs.url("/file.bin"), "") // tool-paced: no near-threshold server rate
 	before := runtime.NumGoroutine()
 
 	pf, err := preflight(context.Background(), d)

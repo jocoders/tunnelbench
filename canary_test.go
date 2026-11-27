@@ -17,7 +17,9 @@ func TestCanaryMeasuresFreshRequestsDuringLongDownloads(t *testing.T) {
 	p := newTestProxy(t, testUser, testPass)
 	fs := newFileServer(t, 1<<20, false) // ~100 s per download at 10,000 B/s
 	cfg := Config{Clients: 2, ConnsPerClient: 2, MbpsPerClient: 0.16, Startup: 500 * time.Millisecond, Duration: 3 * time.Second}
-	rep := runWorkloadWith(t, context.Background(), p, fs.url("/slow.bin"), cfg, withCanary(400*time.Millisecond, 2*time.Second))
+	// /file.bin is paced by the tool itself (1 MiB at 10,000 B/s outlasts the
+	// run); /slow.bin's own send rate is only just above the target.
+	rep := runWorkloadWith(t, context.Background(), p, fs.url("/file.bin"), cfg, withCanary(400*time.Millisecond, 2*time.Second))
 
 	if rep.Status != statusPass {
 		t.Fatalf("workload status %s: %v", rep.Status, rep.Reasons)
@@ -36,7 +38,7 @@ func TestCanaryMeasuresFreshRequestsDuringLongDownloads(t *testing.T) {
 	if c.Latency.TLSHandshake != nil {
 		t.Error("TLS latency reported for an http:// target")
 	}
-	// /slow.bin ignores Range: the probe must still stop after 1 KiB.
+	// The probe reads exactly 1 KiB (the Range-ignored case is covered below).
 	if c.PayloadBytes != c.Succeeded*canaryBytes {
 		t.Errorf("canary payload %d bytes for %d probes, want exactly %d each", c.PayloadBytes, c.Succeeded, canaryBytes)
 	}

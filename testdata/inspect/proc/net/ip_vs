@@ -1,0 +1,6 @@
+IP Virtual Server version 1.2.1 (size=4096)
+Prot LocalAddress:Port Scheduler Flags
+  -> RemoteAddress:Port Forward Weight ActiveConn InActConn
+TCP  0A000001:0050 rr
+  -> 0A000002:0050      Masq    1      0          0
+TCP  0A000001:01BB wlc

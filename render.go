@@ -33,6 +33,9 @@ func renderText(rep *Report) string {
 			p("!!   - %s", r)
 		}
 		p("!! hint: %s", generatorSuspectHint)
+		if rep.Throughput != nil && rep.Throughput.GeneratorHint != "" {
+			p("!! hint: %s", rep.Throughput.GeneratorHint)
+		}
 		if g.StatusWithoutCheck != "" {
 			p("!! the proxy criteria alone gave %s; the status is INVALID", g.StatusWithoutCheck)
 		}
@@ -40,6 +43,15 @@ func renderText(rep *Report) string {
 	}
 	renderRunInfo(p, rep.Run)
 	p("STATUS: %s", rep.Status)
+	if rt := rep.Rate; rt != nil && rep.Knee == nil {
+		p("%s", rt.ResultLine)
+	}
+	if t := rep.Throughput; t != nil {
+		p("%s", t.ResultLine)
+		if t.Saturation != nil {
+			p("          %s", t.Saturation.Text)
+		}
+	}
 	if rep.Knee != nil {
 		p("capacity: %s", kneeLine(*rep.Knee))
 		if rep.Knee.StoppedAtKnee {
@@ -125,6 +137,8 @@ func renderText(rep *Report) string {
 		p("error samples (sanitized)")
 		renderSamples(p, rep.ErrorSamples)
 	}
+	renderRate(p, rep.Rate)
+	renderThroughput(p, rep.Throughput)
 	renderHold(p, rep.Hold)
 	renderCanary(p, rep.Canary, rep.Target.Protocol)
 	renderGeneratorHealth(p, rep.GenHealth)
@@ -444,6 +458,14 @@ func renderSteps(p func(string, ...any), rep *Report) {
 	if rep.Workload.Kind == workloadHold {
 		latCol = " probe p95"
 	}
+	if rep.Workload.Kind == workloadThroughput {
+		renderThroughputSteps(p, rep)
+		return
+	}
+	if rep.Workload.Kind == workloadRate {
+		renderRateSteps(p, rep)
+		return
+	}
 	p("  step  clients  tunnels   Mbit/s target/achieved   error rate   stalls   %s   generator  result", latCol)
 	for _, s := range rep.Steps {
 		if s.Result == stepNotRun {
@@ -517,5 +539,121 @@ func renderHold(p func(string, ...any), h *HoldReport) {
 	}
 	if h.IdleTimeout != nil {
 		p("  %s", h.IdleTimeout.Text)
+	}
+}
+
+// renderThroughput prints the throughput-workload block.
+func renderThroughput(p func(string, ...any), t *ThroughputReport) {
+	if t == nil {
+		return
+	}
+	p("")
+	p("throughput workload (unpaced downloads; steady state)")
+	a := t.Steady
+	p("  aggregate Mbit/s per ~1 s: p50 %.1f  p10 %.1f  max %.1f  mean %.1f  (%d samples)", a.P50, a.P10, a.Max, a.Mean, a.Samples)
+	p("  per tunnel Mbit/s:         p50 %.2f  p10 %.2f  (%d tunnels)", t.PerTunnel.P50, t.PerTunnel.P10, t.PerTunnel.Tunnels)
+	p("  time to first byte ms:     p50 %.0f  p95 %.0f  p99 %.0f  (n %d)", t.TTFBMs.P50, t.TTFBMs.P95, t.TTFBMs.P99, t.TTFBMs.N)
+	errs := "none"
+	if n := sumErrors(t.Errors); n > 0 {
+		errs = fmt.Sprintf("%d (%s)", n, topErrors(t.Errors, 5))
+	}
+	p("  stalls %d; errors %s", t.Stalls, errs)
+	guard := "unlimited (--max-bytes 0)"
+	if t.MaxBytes > 0 {
+		guard = fmtBytes(t.MaxBytes)
+		if t.ByteLimitHit {
+			guard += ", REACHED: the run stopped there"
+		}
+	}
+	p("  total payload %s; byte guard %s", fmtBytes(t.TotalPayload), guard)
+	if t.MinMbps != nil {
+		p("  --min-mbps %.1f", *t.MinMbps)
+	}
+	if t.GeneratorHint != "" {
+		p("  hint: %s", t.GeneratorHint)
+	}
+}
+
+func renderThroughputSteps(p func(string, ...any), rep *Report) {
+	p("  step  clients  tunnels   p50 Mbit/s   p10 Mbit/s   gain     per-tunnel p50   error rate   stalls   generator  result")
+	for _, s := range rep.Steps {
+		if s.Result == stepNotRun || s.Throughput == nil {
+			p("  %4d  %7d  %7d   %10s   %10s   %6s   %14s   %10s   %6s   %-9s  %s", s.Step, s.Clients, s.Tunnels, "-", "-", "-", "-", "-", "-", "-", s.Result)
+			continue
+		}
+		gain := "-"
+		if g := s.Throughput.GainVsPrevious; g != nil {
+			gain = fmt.Sprintf("%+.0f%%", *g*100)
+		}
+		gen := "ok"
+		if s.Generator.Suspect {
+			gen = "SUSPECT"
+		}
+		p("  %4d  %7d  %7d   %10.1f   %10.1f   %6s   %14.2f   %9.3f%%   %6d   %-9s  %s", s.Step, s.Clients, s.Tunnels,
+			s.Throughput.Aggregate.P50, s.Throughput.Aggregate.P10, gain, s.Throughput.PerTunnel.P50, s.ErrorRate.Rate*100, s.BodyStalls, gen, s.Result)
+	}
+	for _, s := range rep.Steps {
+		for _, r := range s.ResultReasons {
+			p("  step %d %s: %s", s.Step, s.Result, r)
+		}
+	}
+}
+
+// renderRate prints the rate-workload block.
+func renderRate(p func(string, ...any), t *RateReport) {
+	if t == nil {
+		return
+	}
+	p("")
+	p("rate workload (open loop: each tunnel opens, GETs %d bytes with Range, closes; latency from the SCHEDULED start)", t.RangeBytes)
+	for _, row := range []struct {
+		name string
+		w    RateWindowReport
+	}{{"startup (warm-up)", t.Startup}, {"steady", t.Steady}} {
+		w := row.w
+		p("  %s: %s/s for %s: scheduled %d, started %d, completed %d, failed %d (generator_backlog %d, unfinished %d), errors %.2f%%",
+			row.name, fmtRate(w.RatePerSec), fmtDurationShort(time.Duration(w.Seconds*float64(time.Second))), w.Scheduled, w.Started, w.Completed, w.Failed, w.Backlog, w.Unfinished, w.ErrorRate*100)
+	}
+	w := t.Steady
+	p("  steady completed per second: p50 %.1f  p10 %.1f  mean %.1f", w.CompletedPerS.P50, w.CompletedPerS.P10, w.CompletedPerS.Mean)
+	p("  steady latency ms                 n       p50      p95      p99      max")
+	for _, row := range []struct {
+		name string
+		l    LatencyStats
+	}{{"TCP connect", w.LatencyMs.TCPConnect}, {"proxy handshake", w.LatencyMs.ProxyHandshake}, {"TLS handshake", w.LatencyMs.TLSHandshake},
+		{"first byte (from schedule)", w.LatencyMs.FirstByte}, {"total (from schedule)", w.LatencyMs.Total}} {
+		l := row.l
+		p("    %-27s %6d %9.1f %8.1f %8.1f %8.1f", row.name, l.N, l.P50, l.P95, l.P99, l.Max)
+	}
+	p("  scheduling lag p99 %.1f ms; in flight min/avg/max %d/%.1f/%d (cap %d)", w.LagP99Ms, w.InflightMin, w.InflightAvg, w.InflightMax, t.MaxInflight)
+	if w.LittlesLaw != "" {
+		p("  Little's law: %s", w.LittlesLaw)
+	}
+	if n := sumErrors(w.Errors); n > 0 {
+		p("  steady errors: %s", topErrors(w.Errors, 6))
+	}
+	if t.MaxP99Ms != nil {
+		p("  --max-p99 %.0f ms", *t.MaxP99Ms)
+	}
+}
+
+func renderRateSteps(p func(string, ...any), rep *Report) {
+	p("  step   rate/s   scheduled   completed/s p50   error rate   backlog   total p95   generator  result")
+	for _, s := range rep.Steps {
+		if s.Rate == nil {
+			p("  %4d  %7d   %9s   %15s   %10s   %7s   %9s   %-9s  %s", s.Step, s.Clients, "-", "-", "-", "-", "-", "-", s.Result)
+			continue
+		}
+		gen := "ok"
+		if s.Generator.Suspect {
+			gen = "SUSPECT"
+		}
+		p("  %4d  %7d   %9d   %15.1f   %9.2f%%   %7d   %6.0f ms   %-9s  %s", s.Step, s.Clients, s.Rate.Scheduled,
+			s.Rate.CompletedPerS.P50, s.Rate.ErrorRate*100, s.Rate.Backlog, s.Rate.LatencyMs.Total.P95, gen, s.Result)
+	}
+	for _, s := range rep.Steps {
+		for _, r := range s.ResultReasons {
+			p("  step %d %s: %s", s.Step, s.Result, r)
+		}
 	}
 }

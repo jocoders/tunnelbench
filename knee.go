@@ -23,6 +23,9 @@ const (
 	stepInvalid    = "invalid"    // generator self-check was suspect in the window
 	stepIncomplete = "incomplete" // measurement window cut short (interrupt)
 	stepNotRun     = "not run"
+	// stepSaturated (throughput workload): an ok step whose p50 grew less
+	// than --saturation-gain; not a failure.
+	stepSaturated = "saturated"
 )
 
 // KneeThresholds are the per-step rules (JSON knee.thresholds).
@@ -30,6 +33,7 @@ type KneeThresholds struct {
 	// Workload hold skips the throughput and canary rules and checks the
 	// probe p95 (instead of the canary p95) against step 1.
 	Workload            string  `json:"workload"`
+	SaturationGain      float64 `json:"saturation_gain,omitempty"` // throughput only
 	MaxErrorRate        float64 `json:"max_error_rate"`
 	MinAchievedFraction float64 `json:"min_achieved_fraction_of_target"`
 	MinLiveFraction     float64 `json:"min_avg_live_tunnels_fraction"`
@@ -41,7 +45,7 @@ type KneeThresholds struct {
 
 func kneeThresholds(cfg Config) KneeThresholds {
 	return KneeThresholds{
-		Workload:     cfg.Workload,
+		Workload: cfg.Workload, SaturationGain: satGain(cfg),
 		MaxErrorRate: cfg.MaxErrorRate, MinAchievedFraction: passThreshold, MinLiveFraction: passThreshold,
 		MinCanarySuccess: kneeCanaryMinSuccess, MinCanaryProbes: kneeCanaryMinProbes,
 		LatencyFactor: cfg.KneeLatencyFactor, LatencyFloorMs: float64(cfg.KneeLatencyFloor) / float64(time.Millisecond),
@@ -76,6 +80,8 @@ type KneeReport struct {
 	StopAtKnee    bool           `json:"stop_at_knee"`
 	StoppedAtKnee bool           `json:"stopped_at_knee"` // later steps were not run because of the knee
 	Thresholds    KneeThresholds `json:"thresholds"`
+	// Saturation is present for a stepped throughput run.
+	Saturation *SaturationReport `json:"saturation,omitempty"`
 }
 
 // evaluateStep sets s.Result and s.ResultReasons. base is step 1 (nil when
@@ -95,13 +101,18 @@ func evaluateStep(s *StepReport, base *StepReport, th KneeThresholds) {
 		add("error rate %.2f%% > %.2f%%", s.ErrorRate.Rate*100, th.MaxErrorRate*100)
 	}
 	hold := th.Workload == workloadHold
-	if min := th.MinAchievedFraction * s.TargetMbps; !hold && s.AchievedMbps < min {
+	// Throughput keeps only the error-rate and generator rules.
+	tput := th.Workload == workloadThroughput
+	// Rate: error rate, generator_backlog, total-latency p95 vs step 1, generator.
+	rate := th.Workload == workloadRate
+	tput = tput || rate // the slow throughput, live-tunnel and canary rules do not apply either
+	if min := th.MinAchievedFraction * s.TargetMbps; !hold && !tput && s.AchievedMbps < min {
 		add("achieved %.3f Mbit/s < %.0f%% of the %.3f Mbit/s target (%.3f)", s.AchievedMbps, th.MinAchievedFraction*100, s.TargetMbps, min)
 	}
-	if min := th.MinLiveFraction * float64(s.Tunnels); s.LiveTunnelsAvg < min {
+	if min := th.MinLiveFraction * float64(s.Tunnels); !tput && s.LiveTunnelsAvg < min {
 		add("average live tunnels %.2f < %.0f%% of %d (%.2f)", s.LiveTunnelsAvg, th.MinLiveFraction*100, s.Tunnels, min)
 	}
-	if probes := s.Canary.Attempted - s.Canary.Aborted; !hold && probes >= int64(th.MinCanaryProbes) {
+	if probes := s.Canary.Attempted - s.Canary.Aborted; !hold && !tput && probes >= int64(th.MinCanaryProbes) {
 		if rate := float64(s.Canary.Succeeded) / float64(probes); rate < th.MinCanarySuccess {
 			add("canary success %.1f%% (%d of %d probes) < %.0f%%", rate*100, s.Canary.Succeeded, probes, th.MinCanarySuccess*100)
 		}
@@ -110,7 +121,13 @@ func evaluateStep(s *StepReport, base *StepReport, th KneeThresholds) {
 	if hold {
 		baseLat, lat, what = probeLatency(base), probeLatency(s), "probe"
 	}
-	if baseLat != nil && lat != nil {
+	if rate {
+		baseLat, lat, what = rateLatency(base), rateLatency(s), "total latency"
+		if s.Rate != nil && s.Rate.Backlog > 0 {
+			add("generator_backlog %d > 0 (in-flight cap %s reached: the system is not keeping up with %d/s)", s.Rate.Backlog, "--rate-max-inflight", s.Clients)
+		}
+	}
+	if baseLat != nil && lat != nil && (!tput || rate) {
 		b := baseLat.P95
 		limit := math.Max(b*th.LatencyFactor, b+th.LatencyFloorMs)
 		if p := lat.P95; p > limit {
@@ -142,11 +159,14 @@ func evaluateSteps(steps []StepReport, th KneeThresholds) KneeReport {
 		}
 		evaluateStep(&steps[i], base, th)
 	}
+	if th.Workload == workloadThroughput {
+		k.Saturation = markSaturation(steps, th.SaturationGain)
+	}
 	var lastOK *StepReport
 	for i := range steps {
 		s := &steps[i]
 		switch s.Result {
-		case stepOK:
+		case stepOK, stepSaturated:
 			lastOK = s
 			continue
 		case stepFail, stepInvalid:
@@ -162,8 +182,11 @@ func evaluateSteps(steps []StepReport, th KneeThresholds) KneeReport {
 	case lastOK != nil:
 		c.Known, c.Step, c.Clients, c.Tunnels, c.AchievedMbps = true, lastOK.Step, lastOK.Clients, lastOK.Tunnels, lastOK.AchievedMbps
 		lat := canaryLatency(lastOK)
-		if th.Workload == workloadHold {
+		switch th.Workload {
+		case workloadHold:
 			lat = probeLatency(lastOK)
+		case workloadRate:
+			lat = rateLatency(lastOK)
 		}
 		if lat != nil {
 			p := lat.P95
@@ -171,6 +194,10 @@ func evaluateSteps(steps []StepReport, th KneeThresholds) KneeReport {
 		}
 		c.AtLeast = !k.Found
 		c.Summary = fmt.Sprintf("%d clients, %d tunnels, %.1f Mbit/s achieved (step %d)", c.Clients, c.Tunnels, c.AchievedMbps, c.Step)
+		if th.Workload == workloadRate && lastOK.Rate != nil {
+			c.Summary = fmt.Sprintf("%d tunnels/s (%.1f/s completed, total latency p95 %.0f ms) (step %d)",
+				c.Clients, lastOK.Rate.CompletedPerS.Mean, lastOK.Rate.LatencyMs.Total.P95, c.Step)
+		}
 		if c.AtLeast {
 			if k.Complete {
 				c.Summary = "no knee found; capacity is at least the last step: " + c.Summary
@@ -181,6 +208,9 @@ func evaluateSteps(steps []StepReport, th KneeThresholds) KneeReport {
 	case k.Found:
 		c.BelowFirstStep = true
 		c.Summary = fmt.Sprintf("below the first step (%d clients)", steps[0].Clients)
+		if th.Workload == workloadRate {
+			c.Summary = fmt.Sprintf("below the first step (%d tunnels/s)", steps[0].Clients)
+		}
 	default:
 		c.Summary = "unknown: no step was measured completely"
 	}
@@ -192,7 +222,11 @@ func kneeLine(k KneeReport) string {
 	if !k.Found {
 		return k.Capacity.Summary
 	}
-	return fmt.Sprintf("%s — knee at step %d (%d clients, %s): %s", k.Capacity.Summary, k.KneeStep, k.KneeClients, k.KneeResult, joinReasons(k.Reasons))
+	unit := "clients"
+	if k.Thresholds.Workload == workloadRate {
+		unit = "tunnels/s"
+	}
+	return fmt.Sprintf("%s — knee at step %d (%d %s, %s): %s", k.Capacity.Summary, k.KneeStep, k.KneeClients, unit, k.KneeResult, joinReasons(k.Reasons))
 }
 
 func joinReasons(rs []string) string {
@@ -234,4 +268,11 @@ func probeLatency(s *StepReport) *LatencyStats {
 		return nil
 	}
 	return s.Probes.Latency
+}
+
+func satGain(cfg Config) float64 {
+	if cfg.isThroughput() {
+		return cfg.SaturationGain
+	}
+	return 0
 }

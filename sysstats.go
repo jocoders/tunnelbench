@@ -440,6 +440,8 @@ type GeneratorHealth struct {
 	// "generator" (-1: unavailable).
 	HostCPUBusyPctAvg float64 `json:"host_cpu_busy_pct_avg_steady"`
 	StealPctAvg       float64 `json:"cpu_steal_pct_avg_steady"`
+	// SchedLagP99Ms is the rate scheduler's steady lag p99 (rate only).
+	SchedLagP99Ms *float64 `json:"sched_lag_p99_ms,omitempty"`
 	// SteadyDropRatio is steady TCPRcvQDrop / steady InSegs (1 when drops
 	// occurred with no segments counted; -1 when not available).
 	SteadyDropRatio float64 `json:"steady_rcvq_drop_ratio"`
@@ -447,8 +449,10 @@ type GeneratorHealth struct {
 		DropRatioMax      float64 `json:"tcp_rcvq_drop_ratio_max"`
 		MemPressuresMax   uint64  `json:"tcp_memory_pressures_max"`
 		TCPMemPressurePgs int64   `json:"tcp_mem_pressure_pages"` // tcp_mem[1]; -1 if not visible
-		HostCPUBusyPctMax float64 `json:"host_cpu_busy_pct_max"`
-		StealPctMax       float64 `json:"cpu_steal_pct_max"`
+		// SchedLagMaxMs is --gen-max-sched-lag; rate workload only.
+		SchedLagMaxMs     *float64 `json:"sched_lag_p99_max_ms,omitempty"`
+		HostCPUBusyPctMax float64  `json:"host_cpu_busy_pct_max"`
+		StealPctMax       float64  `json:"cpu_steal_pct_max"`
 	} `json:"thresholds"`
 	Evaluated bool     `json:"evaluated"` // false when steady state was never reached
 	Suspect   bool     `json:"suspect"`
@@ -505,3 +509,20 @@ func evaluateGenerator(g *GeneratorHealth, maxDropRatio float64, maxPressures ui
 }
 
 const generatorSuspectHint = "raise net.ipv4.tcp_mem (with RAM to back it), use a larger generator host, or split the clients across several generators"
+
+// applySchedLagRule (rate workload) marks the generator SUSPECT when the
+// scheduler's lag p99 exceeds the limit: the generator could not keep the
+// schedule, so later starts were not open loop any more.
+func applySchedLagRule(h *GeneratorHealth, lag []time.Duration, limit time.Duration) {
+	lim := float64(limit) / float64(time.Millisecond)
+	h.Thresholds.SchedLagMaxMs = &lim
+	if len(lag) == 0 {
+		return
+	}
+	p99 := latencyStats(lag).P99
+	h.SchedLagP99Ms = &p99
+	if h.Evaluated && p99 > lim {
+		h.Reasons = append(h.Reasons, fmt.Sprintf("scheduler fell behind: lag p99 %.0f ms > %.0f ms — the generator could not keep the schedule", p99, lim))
+		h.Suspect = true
+	}
+}
