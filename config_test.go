@@ -48,9 +48,9 @@ func TestParseFlags(t *testing.T) {
 		args []string
 		want Config
 	}{
-		{[]string{"--clients", "30"}, Config{Clients: 30, ConnsPerClient: 50, MbpsPerClient: 3, Duration: 20 * time.Minute, Startup: 30 * time.Second, ProgressInterval: 5 * time.Second, MaxErrorRate: defaultMaxErrorRate, GenMaxDropRatio: defaultGenMaxDropRatio, GenMaxPressures: defaultGenMaxPressures}},
+		{[]string{"--clients", "30"}, Config{Clients: 30, ConnsPerClient: 50, MbpsPerClient: 3, Duration: 20 * time.Minute, Startup: 30 * time.Second, ProgressInterval: 5 * time.Second, MaxErrorRate: defaultMaxErrorRate, GenMaxDropRatio: defaultGenMaxDropRatio, GenMaxPressures: defaultGenMaxPressures, StepRamp: defaultStepRamp, StepDuration: defaultStepDuration, KneeLatencyFactor: defaultKneeLatencyFactor, KneeLatencyFloor: defaultKneeLatencyFloor, StopAtKnee: true, Workload: workloadSlow, HoldProbeInterval: defaultHoldProbeInterval}},
 		{[]string{"--clients=50", "--connections-per-client", "10", "--mbps-per-client", "1.5", "--duration", "90s"},
-			Config{Clients: 50, ConnsPerClient: 10, MbpsPerClient: 1.5, Duration: 90 * time.Second, Startup: 30 * time.Second, ProgressInterval: 5 * time.Second, MaxErrorRate: defaultMaxErrorRate, GenMaxDropRatio: defaultGenMaxDropRatio, GenMaxPressures: defaultGenMaxPressures}},
+			Config{Clients: 50, ConnsPerClient: 10, MbpsPerClient: 1.5, Duration: 90 * time.Second, Startup: 30 * time.Second, ProgressInterval: 5 * time.Second, MaxErrorRate: defaultMaxErrorRate, GenMaxDropRatio: defaultGenMaxDropRatio, GenMaxPressures: defaultGenMaxPressures, StepRamp: defaultStepRamp, StepDuration: defaultStepDuration, KneeLatencyFactor: defaultKneeLatencyFactor, KneeLatencyFloor: defaultKneeLatencyFloor, StopAtKnee: true, Workload: workloadSlow, HoldProbeInterval: defaultHoldProbeInterval}},
 	}
 	for _, tc := range ok {
 		got, err := parseFlags(tc.args, io.Discard)

@@ -42,8 +42,10 @@ func preflight(ctx context.Context, d *Dialer) (*PreflightInfo, error) {
 	info := &PreflightInfo{FileSizeBytes: -1, KeepAliveReuse: "not checked"}
 	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
-	if addrs, err := net.DefaultResolver.LookupHost(ctx, d.ep.ProxyHost); err == nil {
-		info.ProxyAddresses = addrs
+	if d.ep.ProxyHost != "" {
+		if addrs, err := net.DefaultResolver.LookupHost(ctx, d.ep.ProxyHost); err == nil {
+			info.ProxyAddresses = addrs
+		}
 	}
 	conn, tm, err := d.Open(ctx)
 	if err != nil {
@@ -134,6 +136,9 @@ func explainOpenError(d *Dialer, err error) error {
 		hint = fmt.Sprintf("the proxy refused the tunnel to %s; check that the access is active and the exit node can reach the file server", d.ep.Authority)
 	case strings.HasPrefix(be.Category, "dial_") || be.Category == "dns_error":
 		hint = fmt.Sprintf("could not connect to the proxy gateway at %s", d.proxyAddr)
+		if d.direct {
+			hint = fmt.Sprintf("could not connect directly to the file server at %s", d.proxyAddr)
+		}
 	case be.Category == "tls_certificate_invalid":
 		hint = "the file server's TLS certificate failed validation (use --ca-file for a private CA, or an http:// URL)"
 	case strings.HasPrefix(be.Category, "tls_"):

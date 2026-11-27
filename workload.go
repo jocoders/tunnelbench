@@ -66,6 +66,7 @@ type slot struct {
 	up        bool
 	everUp    bool
 	downSince time.Time
+	upSince   time.Time
 	downs     []interval // closed down intervals
 	drops     int
 }
@@ -84,6 +85,11 @@ type phaseMetrics struct {
 	errors                     map[string]int64
 	tcpLat, tunnelLat          []time.Duration
 	tlsLat, ttfb               []time.Duration
+	// hold workload: keep-alive probes on open tunnels
+	probes, probeFailures, probeBytes int64
+	probeLat                          []time.Duration
+	// lifetimes: how long each abnormally dropped tunnel had been up
+	lifetimes []time.Duration
 }
 
 type intervalSample struct {
@@ -97,6 +103,8 @@ type intervalSample struct {
 	// Generator kernel TCP state at the end of the interval (-1: unavailable).
 	tcpMemPages int64
 	rcvqDropCum int64 // TCPRcvQDrop since run start
+	win         int   // window the interval covers
+	probesCum   int64 // hold: probes since run start
 }
 
 // byteSample is a snapshot of every customer's cumulative payload counter.
@@ -119,8 +127,10 @@ type Runner struct {
 	customers []*customer
 	slots     []*slot
 	canary    *canary
-	t0        time.Time
-	phase     atomic.Int32
+	// holdRequest is the hold workload's keep-alive probe (Range: bytes=0-0).
+	holdRequest string
+	t0          time.Time
+	phase       atomic.Int32
 
 	// mu guards the metrics below AND every phase transition (setPhase), and
 	// is always taken before a slot's mu. Each event reads the phase and
@@ -129,6 +139,13 @@ type Runner struct {
 	// nothing more is recorded (no shutdown noise).
 	mu sync.Mutex
 	m  [2]phaseMetrics
+	// sched is the run as windows (see window); wm holds the same counters
+	// per window, recorded in the same critical section as m. win is the
+	// current window (-1 once done); it changes only under mu.
+	sched []window
+	wm    []phaseMetrics
+	win   int
+	wins  []winStats // per-window control data; carried is set under mu
 	// carried counts tunnels that were already up when steady state began;
 	// each is one steady-state error-rate unit (it can end in at most one
 	// steady-state drop without a new open being recorded in steady state).
@@ -142,6 +159,7 @@ type Runner struct {
 	lastT       time.Time
 	lastBytes   []int64
 	intervals   []intervalSample
+	ctlWin      int          // window the control goroutine is in (intervals are split at window boundaries)
 	samples     []byteSample // steady state only
 
 	// generator self-check, owned by the control goroutine in Run. kernel is
@@ -150,6 +168,7 @@ type Runner struct {
 	// run metadata: meta comes from main (nil in tests), runID is set when
 	// the run starts.
 	meta                           *RunMeta
+	stoppedAtKnee                  bool // stepped: the run ended after the knee step
 	runID                          string
 	tcpSysctls                     TCPSysctls
 	tcpStart, tcpSteady, tcpEnd    tcpSnapshot
@@ -170,11 +189,25 @@ func newRunner(cfg Config, d *Dialer, out io.Writer) *Runner {
 
 		tcpPeakPages: -1, tcpPeakPagesStdy: -1, kernel: defaultKernel,
 	}
+	if d != nil {
+		r.holdRequest = d.buildGET("Range: bytes=0-0\r\n")
+	}
 	for i := range r.m {
 		r.m[i].errors = map[string]int64{}
 	}
+	r.sched = buildSchedule(cfg)
+	r.wm = make([]phaseMetrics, len(r.sched))
+	r.wins = make([]winStats, len(r.sched))
+	for i := range r.wm {
+		r.wm[i].errors = map[string]int64{}
+		r.wins[i].peakPages = -1
+	}
 	for i := 0; i < cfg.Clients; i++ {
 		r.customers = append(r.customers, &customer{})
+	}
+	if cfg.Steps != nil {
+		r.addSteppedSlots()
+		return r
 	}
 	total := cfg.TotalTunnels()
 	spread := cfg.rampSpread()
@@ -190,6 +223,69 @@ func newRunner(cfg Config, d *Dialer, out io.Writer) *Runner {
 		}
 	}
 	return r
+}
+
+// addSteppedSlots creates the slots of a stepped run: each step's new
+// clients open their tunnels interleaved over the first 5/6 of that step's
+// ramp window (like a normal startup), starting when the ramp begins.
+func (r *Runner) addSteppedSlots() {
+	spread := Config{Startup: r.cfg.StepRamp}.rampSpread()
+	var at time.Duration
+	prev := 0
+	for _, w := range r.sched {
+		if w.kind == windowRamp {
+			n := (w.clients - prev) * r.cfg.ConnsPerClient
+			j := 0
+			for k := 0; k < r.cfg.ConnsPerClient; k++ {
+				for c := prev; c < w.clients; c++ {
+					r.slots = append(r.slots, &slot{
+						id: len(r.slots), customer: c,
+						startOffset: at + time.Duration(int64(spread)/int64(n)*int64(j)+int64(spread)%int64(n)*int64(j)/int64(n)),
+					})
+					j++
+				}
+			}
+			prev = w.clients
+		}
+		at += w.dur
+	}
+}
+
+// winBucketLocked is the current window's metrics, or nil once done.
+func (r *Runner) winBucketLocked() *phaseMetrics {
+	if r.win < 0 || r.win >= len(r.wm) {
+		return nil
+	}
+	return &r.wm[r.win]
+}
+
+// countUpLocked counts slots that are up; caller holds r.mu.
+func (r *Runner) countUpLocked() int64 {
+	var n int64
+	for _, s := range r.slots {
+		s.mu.Lock()
+		if s.up {
+			n++
+		}
+		s.mu.Unlock()
+	}
+	return n
+}
+
+// setWindow enters window i under r.mu: it records the tunnels up at that
+// instant for the window and, when the window is the steady phase, as
+// r.carried, exactly as setPhase(phaseSteady) does.
+func (r *Runner) setWindow(i int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up := r.countUpLocked()
+	r.wins[i].carried = up
+	r.win = i
+	p := phaseOfWindow(r.sched, i)
+	if p == phaseSteady {
+		r.carried = up
+	}
+	r.phase.Store(int32(p))
 }
 
 // phaseIdxLocked returns the metrics bucket for the current phase, or -1
@@ -211,15 +307,13 @@ func (r *Runner) phaseIdxLocked() int {
 func (r *Runner) setPhase(p phase) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p == phaseSteady {
-		r.carried = 0
-		for _, s := range r.slots {
-			s.mu.Lock()
-			if s.up {
-				r.carried++
-			}
-			s.mu.Unlock()
-		}
+	switch p {
+	case phaseSteady:
+		r.carried = r.countUpLocked()
+		r.win = len(r.sched) - 1
+		r.wins[r.win].carried = r.carried
+	case phaseDone:
+		r.win = -1
 	}
 	r.phase.Store(int32(p))
 }
@@ -263,16 +357,25 @@ func (r *Runner) Run(ctx context.Context, pf *PreflightInfo) *Report {
 	// cannot coarsen or disable the throughput-window criterion.
 	sampleTick := time.NewTicker(r.resolution)
 	defer sampleTick.Stop()
-	steadyTimer := time.NewTimer(r.cfg.Startup)
-	defer steadyTimer.Stop()
-	var endC <-chan time.Time
-	var endTimer *time.Timer
+	// The schedule drives the run: a normal run is [startup, steady], so
+	// this timer fires once at the steady boundary and once at the end,
+	// exactly as the former startup and end timers did.
+	cur := 0
+	winTimer := time.NewTimer(r.sched[0].dur)
+	defer winTimer.Stop()
+	r.wins[0].reached, r.wins[0].start = true, r.t0
 	canaryCtx, stopCanary := context.WithCancel(wctx)
 	defer stopCanary()
 	canaryDone := make(chan struct{})
+	stepCanaryStopped := true
+	var stopStepCanary func() // stops the canary of a non-final measure window
 
-	fmt.Fprintf(r.out, "startup: opening %d tunnels over %s, steady state begins at +%s\n",
-		len(r.slots), r.cfg.rampSpread().Round(time.Second), r.cfg.Startup)
+	if r.cfg.Steps == nil {
+		fmt.Fprintf(r.out, "startup: opening %d tunnels over %s, steady state begins at +%s\n",
+			len(r.slots), r.cfg.rampSpread().Round(time.Second), r.cfg.Startup)
+	} else {
+		r.printStepBanner(0)
+	}
 	interrupted := false
 	steadyReached := false
 loop:
@@ -281,27 +384,73 @@ loop:
 		case <-ctx.Done():
 			interrupted = true
 			break loop
-		case <-steadyTimer.C:
+		case <-winTimer.C:
+			next := cur + 1
+			if next == len(r.sched) {
+				break loop
+			}
 			now := time.Now()
-			r.closeInterval(now, phaseStartup, sys)
-			r.steadyStart = now
-			r.setPhase(phaseSteady)
-			r.tcpSteady = r.kernel.tcpSnapshot()
-			r.notePeak(r.tcpSteady.memPages, true)
-			r.takeSample(now)
-			sampleTick.Reset(r.resolution)
-			endTimer = time.NewTimer(r.cfg.Duration)
-			endC = endTimer.C
-			progress.Reset(r.cfg.ProgressInterval)
-			steadyReached = true
-			go func() {
-				defer close(canaryDone)
-				r.canary.run(canaryCtx)
-			}()
-			fmt.Fprintf(r.out, "--- startup complete: %d/%d tunnels live; steady-state measurement for %s begins (latency canary: 1 extra tunnel every %s) ---\n",
-				r.liveTotal(), len(r.slots), r.cfg.Duration, r.canary.interval)
-		case <-endC:
-			break loop
+			r.closeInterval(now, phase(r.phase.Load()), sys)
+			if stopStepCanary != nil { // a non-final measure window ends
+				stopStepCanary()
+				stopStepCanary = nil
+			}
+			r.endWindow(cur, now)
+			if r.cfg.Steps != nil && r.cfg.StopAtKnee && r.sched[cur].kind == windowMeasure {
+				if knee, sr := r.kneeReachedAt(cur, now); knee {
+					r.stoppedAtKnee = true
+					fmt.Fprintf(r.out, "--- step %d/%d is %s (%s); stopping at the knee ---\n",
+						sr.Step, len(r.cfg.Steps.Counts), sr.Result, joinReasons(sr.ResultReasons))
+					break loop
+				}
+			}
+			cur = next
+			r.ctlWin = cur
+			w := r.sched[cur]
+			r.setWindow(cur)
+			ws := &r.wins[cur]
+			ws.reached, ws.start = true, now
+			winTimer.Reset(w.dur)
+			if phaseOfWindow(r.sched, cur) == phaseSteady {
+				r.steadyStart = now
+				r.tcpSteady = r.kernel.tcpSnapshot()
+				r.notePeak(r.tcpSteady.memPages, true)
+				ws.tcpStart, ws.bytesStart, ws.canary = r.tcpSteady, r.byteCounters(), r.canary
+				r.takeSample(now)
+				sampleTick.Reset(r.resolution)
+				progress.Reset(r.cfg.ProgressInterval)
+				steadyReached = true
+				go func() {
+					defer close(canaryDone)
+					r.canary.run(canaryCtx)
+				}()
+				if r.cfg.Steps == nil {
+					fmt.Fprintf(r.out, "--- startup complete: %d/%d tunnels live; steady-state measurement for %s begins (latency canary: 1 extra tunnel every %s) ---\n",
+						r.liveTotal(), len(r.slots), r.cfg.Duration, r.canary.interval)
+				} else {
+					r.printStepBanner(cur)
+				}
+				continue
+			}
+			if w.kind == windowMeasure { // a non-final step's measurement
+				ws.tcpStart, ws.bytesStart = r.kernel.tcpSnapshot(), r.byteCounters()
+				r.notePeak(ws.tcpStart.memPages, false)
+				c := newCanary(r.d)
+				c.interval, c.timeout = r.canary.interval, r.canary.timeout
+				ws.canary = c
+				cctx, cancel := context.WithCancel(wctx)
+				done := make(chan struct{})
+				go func() { defer close(done); c.run(cctx) }()
+				stopStepCanary = func() {
+					cancel()
+					select {
+					case <-done:
+					case <-time.After(shutdownGrace):
+						stepCanaryStopped = false
+					}
+				}
+			}
+			r.printStepBanner(cur)
 		case now := <-sampleTick.C:
 			steady := phase(r.phase.Load()) == phaseSteady
 			if steady && now.After(r.steadyStart) {
@@ -316,9 +465,6 @@ loop:
 			r.printProgress()
 		}
 	}
-	if endTimer != nil {
-		endTimer.Stop()
-	}
 	end := time.Now()
 	last := phase(r.phase.Load())
 	// Stop recording first: anything finishing after end is shutdown noise.
@@ -329,11 +475,17 @@ loop:
 		r.takeSample(end)
 	}
 	r.closeInterval(end, last, sys)
+	if stopStepCanary != nil {
+		stopStepCanary()
+	}
+	if !r.stoppedAtKnee { // a window ended at the knee is already closed
+		r.endWindowWith(cur, end, r.tcpEnd)
+	}
 	if interrupted {
 		fmt.Fprintln(r.out, "interrupted: closing all tunnels and writing a partial report ...")
 	}
 	stopCanary()
-	canaryStopped := true
+	canaryStopped := stepCanaryStopped
 	if steadyReached {
 		select {
 		case <-canaryDone:
@@ -344,6 +496,52 @@ loop:
 	cancelWorkers()
 	stopped := waitTimeout(&wg, shutdownGrace) && canaryStopped
 	return r.buildReport(end, interrupted, stopped, pf)
+}
+
+// byteCounters snapshots every customer's cumulative payload bytes.
+func (r *Runner) byteCounters() []int64 {
+	b := make([]int64, len(r.customers))
+	for i, c := range r.customers {
+		b[i] = c.bytes.Load()
+	}
+	return b
+}
+
+// endWindow closes window i at now (measure windows take their end
+// snapshots; ramps need none).
+func (r *Runner) endWindow(i int, now time.Time) {
+	var tcp tcpSnapshot
+	if r.sched[i].kind == windowMeasure {
+		tcp = r.kernel.tcpSnapshot()
+		r.notePeak(tcp.memPages, phaseOfWindow(r.sched, i) == phaseSteady)
+	}
+	r.endWindowWith(i, now, tcp)
+}
+
+func (r *Runner) endWindowWith(i int, now time.Time, tcp tcpSnapshot) {
+	ws := &r.wins[i]
+	ws.end = now
+	ws.complete = !now.Before(ws.start.Add(r.sched[i].dur))
+	if r.sched[i].kind == windowMeasure {
+		ws.tcpEnd, ws.bytesE = tcp, r.byteCounters()
+	}
+}
+
+// printStepBanner announces window i of a stepped run.
+func (r *Runner) printStepBanner(i int) {
+	w := r.sched[i]
+	n := len(r.cfg.Steps.Counts)
+	if w.kind == windowRamp {
+		prev := 0
+		if w.step > 0 {
+			prev = r.cfg.Steps.Counts[w.step-1]
+		}
+		fmt.Fprintf(r.out, "--- step %d/%d: ramping %d new clients (%d -> %d, %d tunnels) over %s ---\n",
+			w.step+1, n, w.clients-prev, prev, w.clients, w.clients*r.cfg.ConnsPerClient, w.dur)
+		return
+	}
+	fmt.Fprintf(r.out, "--- step %d/%d: measuring %d clients for %s (%d/%d tunnels live; latency canary every %s) ---\n",
+		w.step+1, n, w.clients, w.dur, r.liveTotal(), w.clients*r.cfg.ConnsPerClient, r.canary.interval)
 }
 
 func (r *Runner) takeSample(now time.Time) {
@@ -373,10 +571,11 @@ func (r *Runner) closeInterval(now time.Time, ph phase, sys *sysSampler) {
 		delta[i] = cur[i] - r.lastBytes[i]
 	}
 	r.mu.Lock()
-	var errs, reconn int64
+	var errs, reconn, probes int64
 	for i := range r.m {
 		errs += r.m[i].failures + r.m[i].drops - r.m[i].cleanCloses
 		reconn += r.m[i].reconnects
+		probes += r.m[i].probes
 	}
 	r.mu.Unlock()
 	tcp := r.kernel.tcpSnapshot()
@@ -391,9 +590,16 @@ func (r *Runner) closeInterval(now time.Time, ph phase, sys *sysSampler) {
 	r.intervals = append(r.intervals, intervalSample{
 		start: r.lastT, end: now, phase: ph, delta: delta,
 		live: r.liveTotal(), errorsCum: errs, reconnCum: reconn, sys: sys.sample(),
-		tcpMemPages: tcpMem, rcvqDropCum: rcvq,
+		tcpMemPages: tcpMem, rcvqDropCum: rcvq, win: r.ctlWin, probesCum: probes,
 	})
 	r.lastT, r.lastBytes = now, cur
+}
+
+// curWindow is the current window index (-1 once done).
+func (r *Runner) curWindow() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.win
 }
 
 // notePeak records a sockstat TCP memory reading (pages; <0 = unavailable)
@@ -403,9 +609,27 @@ func (r *Runner) notePeak(pages int64, steady bool) {
 		return
 	}
 	r.tcpPeakPages = max(r.tcpPeakPages, pages)
+	if i := r.curWindow(); i >= 0 && r.sched[i].kind == windowMeasure {
+		r.wins[i].peakPages = max(r.wins[i].peakPages, pages)
+	}
 	if steady {
 		r.tcpPeakPagesStdy = max(r.tcpPeakPagesStdy, pages)
 	}
+}
+
+// intervalCanary is the canary running in the interval's window: the
+// steady-state canary for a normal run, the step's canary when stepped.
+func (r *Runner) intervalCanary(iv intervalSample) *canary {
+	if r.cfg.Steps == nil {
+		if iv.phase == phaseSteady {
+			return r.canary
+		}
+		return nil
+	}
+	if iv.win >= 0 {
+		return r.wins[iv.win].canary
+	}
+	return nil
 }
 
 func (r *Runner) printProgress() {
@@ -445,10 +669,22 @@ func (r *Runner) printProgress() {
 	if iv.phase == phaseSteady {
 		where = fmt.Sprintf("steady %s/%s", fmtClock(iv.end.Sub(r.steadyStart)), fmtClock(r.cfg.Duration))
 	}
+	if r.cfg.Steps != nil && iv.win >= 0 {
+		w, ws := r.sched[iv.win], r.wins[iv.win]
+		where = fmt.Sprintf("step %d/%d ramp", w.step+1, len(r.cfg.Steps.Counts))
+		if w.kind == windowMeasure {
+			where = fmt.Sprintf("step %d/%d %s/%s", w.step+1, len(r.cfg.Steps.Counts), fmtClock(iv.end.Sub(ws.start)), fmtClock(w.dur))
+		}
+	}
 	canary := ""
-	if iv.phase == phaseSteady {
-		cc := r.canary.counts()
+	if c := r.intervalCanary(iv); c != nil {
+		cc := c.counts()
 		canary = fmt.Sprintf(" | canary ok %d fail %d skip %d", cc.succeeded, cc.failed, cc.skipped)
+	}
+	if r.cfg.isHold() {
+		fmt.Fprintf(r.out, "[%s] %-20s tunnels %d/%d | hold: probes %d | errors %d, reconnects %d | cpu %.0f%%%s\n",
+			fmtClock(elapsed), where, iv.live, len(r.slots), iv.probesCum, iv.errorsCum, iv.reconnCum, iv.sys.ProcCPUPct, canary+gen)
+		return
 	}
 	fmt.Fprintf(r.out, "[%s] %-20s tunnels %d/%d | %.2f of %.2f Mbit/s | per-customer min %.2f p50 %.2f max %.2f, below 90%%: %d/%d | errors %d, reconnects %d | payload %s | cpu %.0f%%%s\n",
 		fmtClock(elapsed), where, iv.live, len(r.slots),
@@ -515,7 +751,13 @@ func (r *Runner) runSlot(ctx context.Context, s *slot) {
 			continue
 		}
 		stop := context.AfterFunc(ctx, func() { conn.Close() })
-		clean, derr := r.download(ctx, s, conn, &bo)
+		var clean bool
+		var derr error
+		if r.cfg.isHold() {
+			derr = r.hold(ctx, conn) // never a clean end
+		} else {
+			clean, derr = r.download(ctx, s, conn, &bo)
+		}
 		stop()
 		conn.Close()
 		canceled := ctx.Err() != nil
@@ -620,6 +862,7 @@ func (r *Runner) markUpLocked(s *slot, now time.Time, ph int) {
 	first := now.Sub(r.t0.Add(s.startOffset))
 	s.downs = append(s.downs, interval{s.downSince, now})
 	s.up, s.everUp = true, true
+	s.upSince = now
 	s.mu.Unlock()
 
 	c := r.customers[s.customer]
@@ -634,6 +877,12 @@ func (r *Runner) markUpLocked(s *slot, now time.Time, ph int) {
 		return
 	}
 	r.m[ph].establishments++
+	if w := r.winBucketLocked(); w != nil {
+		w.establishments++
+		if reconnect {
+			w.reconnects++
+		}
+	}
 	if reconnect {
 		r.m[ph].reconnects++
 		r.recoveries = append(r.recoveries, waited)
@@ -657,6 +906,7 @@ func (r *Runner) markDown(s *slot, now time.Time, countDrop, clean bool, derr er
 	if countDrop {
 		s.drops++
 	}
+	lived := now.Sub(s.upSince)
 	s.mu.Unlock()
 	r.customers[s.customer].live.Add(-1)
 	ph := r.phaseIdxLocked()
@@ -666,6 +916,14 @@ func (r *Runner) markDown(s *slot, now time.Time, countDrop, clean bool, derr er
 	r.m[ph].drops++
 	if clean {
 		r.m[ph].cleanCloses++
+	} else {
+		r.m[ph].lifetimes = appendCapped(r.m[ph].lifetimes, lived)
+	}
+	if w := r.winBucketLocked(); w != nil {
+		w.drops++
+		if clean {
+			w.cleanCloses++
+		}
 	}
 	if derr != nil {
 		r.addErrorLocked(ph, derr)
@@ -701,6 +959,12 @@ func (r *Runner) recordOpen(s *slot, now time.Time, tm openTimings, err error) {
 			m.failures++
 			r.addErrorLocked(ph, err)
 		}
+		if w := r.winBucketLocked(); w != nil {
+			w.attempts++
+			if err != nil {
+				w.failures++
+			}
+		}
 	}
 	if err == nil {
 		r.markUpLocked(s, now, ph)
@@ -715,6 +979,9 @@ func (r *Runner) addErrorLocked(ph int, err error) {
 	}
 	detail = r.d.red.clean(detail)
 	r.m[ph].errors[cat]++
+	if w := r.winBucketLocked(); w != nil {
+		w.errors[cat]++
+	}
 	samples := r.errSamples[cat]
 	if len(samples) < errSamplesPerCat {
 		for _, x := range samples {
@@ -732,6 +999,9 @@ func (r *Runner) recordResponse(ttfb time.Duration) {
 	if ph := r.phaseIdxLocked(); ph >= 0 {
 		r.m[ph].requests++
 		r.m[ph].ttfb = appendCapped(r.m[ph].ttfb, ttfb)
+		if w := r.winBucketLocked(); w != nil {
+			w.requests++
+		}
 	}
 }
 
@@ -740,5 +1010,8 @@ func (r *Runner) recordCompleted() {
 	defer r.mu.Unlock()
 	if ph := r.phaseIdxLocked(); ph >= 0 {
 		r.m[ph].completed++
+		if w := r.winBucketLocked(); w != nil {
+			w.completed++
+		}
 	}
 }

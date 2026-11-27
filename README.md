@@ -89,6 +89,9 @@ Optional flags (defaults shown):
 --protocol http|socks5 (default http)   --max-error-rate 0.005
 --gen-max-drop-ratio 0.0001   --gen-max-pressures 0   (flags only; never asked)
 --label key=value   (repeatable, max 20; flags only)
+--steps N1,N2,...  --step-ramp 30s  --step-duration 3m  --knee-latency-factor 2
+--knee-latency-floor 100ms  --stop-at-knee=true   (stepped load; flags only)
+--workload slow|hold  --hold-probe-interval 30s
 ```
 
 `--label` tags a run, e.g. `--label worker=sha256:7ddd… --label exit=nl --label note=after-tcp-tuning`.
@@ -131,8 +134,9 @@ otherwise they run right after the workload questions.
 
 Credentials are only kept in memory. They are never accepted as arguments and never written to
 the console, reports or logs. Error text is scrubbed of the username, the password and their
-encoded forms. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and similar variables are ignored, and the
-tool never connects to the target directly.
+encoded forms. `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and similar variables are ignored. The tool
+connects to the target directly **only** in the `--direct` control mode (see below); otherwise every
+connection goes through the proxy.
 
 The tool then prints the plan (customers, tunnels, per-customer and total rate, duration,
 approximate volume, latency canary), runs a **preflight** and starts without asking for confirmation. The
@@ -141,6 +145,86 @@ response. If preflight fails, nothing else starts.
 
 Ctrl+C (or SIGTERM/SIGHUP) closes every tunnel and writes a partial report marked
 `INCOMPLETE`. Press Ctrl+C a second time to exit immediately.
+
+## Stepped load (`--steps`)
+
+`--steps 10,20,30,40,50` grows the load within one run (2–20 cumulative client counts, strictly
+increasing; flags only). It replaces `--clients`, `--startup` and `--duration` (combining them is an
+error); the largest step is the client count for the open-files and TCP-memory checks. Clients of
+earlier steps keep running. Each step opens only its new clients' tunnels, interleaved over the first
+5/6 of `--step-ramp` (default 30s), then measures for `--step-duration` (default 3m). The latency
+canary runs in every measurement window, and the generator self-check takes snapshots at each
+window's start and end.
+
+The JSON gets a `steps` array (measurement windows only, ramps excluded): target and achieved
+Mbit/s, live tunnels min/avg, error rate (same formula as the criterion), errors by category, body
+stalls, reconnects, canary counts and successful-probe p50/p95/p99, and generator counter deltas
+with a suspect flag. The text report adds one row per step, and progress lines show `step N/M`.
+**Knee detection.** After each step's measurement window the step is `ok`, `fail` or `invalid`:
+
+- `fail` if the error rate is above `--max-error-rate`, achieved Mbit/s is below 90 % of the step
+  target, average live tunnels are below 90 % of the step's tunnels, the canary succeeded on fewer
+  than 99 % of at least 10 probes, or (from step 2 on) the canary p95 exceeds
+  `max(step-1 p95 × --knee-latency-factor, step-1 p95 + --knee-latency-floor)` (defaults 2 and 100ms);
+- `invalid` if the generator self-check was suspect in that window.
+
+Every triggered rule is listed with its measured value and threshold. The **knee** is the first
+step that is not `ok`; the **capacity** is the last `ok` step before it (clients, tunnels, achieved
+Mbit/s, canary p95), "below the first step" if step 1 already fails, or "at least the last step" if
+no knee is found. With `--stop-at-knee` (default true) the run ends right after the knee step and
+the remaining steps are reported as `not run`; with `--stop-at-knee=false` all steps run.
+
+Status of a stepped run: `INCOMPLETE` on interrupt; `INVALID` if the knee step is invalid; `FAIL`
+if a knee was found (capacity in the reasons); `PASS` if every planned step is ok. The existing
+per-customer criteria, steady state and generator_health are computed over the last planned step
+when it ran and are informational only (their findings appear as warnings). The JSON has a `knee`
+object and a `result`/`result_reasons` per step; the text report shows a `capacity:` line under
+STATUS and a result column in the step table. Non-stepped runs keep their verdict exactly.
+
+## Hold workload (`--workload hold`)
+
+`--workload hold` (or answering `hold` to `Workload [slow/hold] (default slow):`, asked on a terminal
+right after the Mode question) measures connection capacity and idle-tunnel survival instead of
+throughput. Tunnels open exactly as in the slow workload (ramp, proxy protocol or direct, TLS), then
+download nothing: every `--hold-probe-interval` (default 30s, random phase per tunnel) each tunnel
+sends `GET <file URL>` with `Range: bytes=0-0` on the same tunnel and reads the response fully (at
+most 64 body bytes). A probe failure, or the tunnel closing or resetting while idle, ends the tunnel
+as an error (`hold_probe_timeout`, `hold_probe_reset`, `hold_probe_closed`, `hold_probe_status_N`,
+`hold_probe_body_too_large`, `hold_idle_closed`, `hold_idle_reset`, …) and the slot reconnects with
+the usual backoff. `--mbps-per-client` is not used (and not asked). Piped input stays slow.
+
+Verdict: the error-rate criterion (failed opens + abnormal drops over attempts + probes + carried
+tunnels; a failed probe is counted once, as the abnormal drop it causes), the average-live-tunnel
+and tunnel-deficit criteria apply; the throughput criteria are shown as not applicable. With
+`--steps`, each step is judged on error rate, live tunnels, probe p95 against step 1 (instead of
+the canary p95) and the generator; throughput is skipped, so the knee is a connection-count knee.
+
+The JSON has `run.workload` and a `hold` section (probes, failures, probe latency p50/p95/p99 per
+phase, live tunnels, a histogram of tunnel lifetime at every abnormal drop, and
+`possible_idle_timeout` when at least 5 drops share a lifetime within ±5 %, e.g.
+`possible idle timeout ≈ 900 s (37 tunnels dropped at 893–905 s)`).
+
+## Control run (`--direct`)
+
+Before testing a proxy, run the identical test straight to the file server:
+
+```bash
+./proxy-capacity --direct --clients 30      # same parameters as the proxy run you plan
+./proxy-capacity --clients 30               # then the proxy run
+```
+
+`--direct` (or answering `direct` to the first question, `Mode [proxy/direct] (default proxy):`, on
+a terminal) opens every workload connection, the preflight and the latency canary as plain TCP to
+the file server's host:port, with TLS for https as usual. No proxy question is asked and no
+credentials exist; only the test file URL and the workload options are asked. Criteria, error rate,
+generator self-check and run metadata are evaluated exactly as for a proxy run. The reports say
+`CONTROL RUN (direct, no proxy)` at the top, `run.mode` is `direct`, the protocol is `direct`, the
+proxy fields are empty, and the report file names end in `-direct`. `--direct` cannot be combined
+with `--protocol`. Piped input without `--direct` stays in proxy mode with exactly five lines.
+
+**If the control run is not clean** (FAIL, INVALID, errors or stalls), the problem is the test bench
+(generator host, file server or the network between them), not the proxy. Fix the bench before
+testing the proxy; otherwise a proxy FAIL proves nothing about the proxy.
 
 ## How it behaves
 

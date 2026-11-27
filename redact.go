@@ -15,6 +15,9 @@ const redacted = "[REDACTED]"
 type redactor struct{ secrets []string }
 
 func newRedactor(username, password string) *redactor {
+	if username == "" && password == "" {
+		return &redactor{} // direct mode: no credentials (":" must not be redacted)
+	}
 	set := map[string]bool{}
 	add := func(s string) {
 		if s != "" {

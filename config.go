@@ -46,6 +46,22 @@ type Config struct {
 	ProgressInterval time.Duration
 	ResultsDir       string
 	CAFile           string
+	// Steps is the stepped-load plan (--steps); nil for a normal run, which
+	// keeps Config comparable. With steps, Clients is the largest step.
+	Steps        *StepPlan
+	StepRamp     time.Duration // --step-ramp: ramp of each step's new clients
+	StepDuration time.Duration // --step-duration: measurement after each ramp
+	// Knee detection (stepped runs only, flags only).
+	KneeLatencyFactor float64       // --knee-latency-factor
+	KneeLatencyFloor  time.Duration // --knee-latency-floor
+	StopAtKnee        bool          // --stop-at-knee
+	// Workload is workloadSlow (paced downloads, default) or workloadHold
+	// (tunnels kept open and idle with keep-alive probes).
+	Workload          string
+	HoldProbeInterval time.Duration // --hold-probe-interval (hold only)
+	// Direct is the --direct control mode: no proxy at all. When the flag is
+	// absent, a terminal user is asked (Mode [proxy/direct]).
+	Direct bool
 	// Labels from --label key=value (flags only); nil when none were given,
 	// which keeps Config comparable.
 	Labels *LabelSet
@@ -85,6 +101,8 @@ func (c Config) rampSpread() time.Duration { return c.Startup/6*5 + c.Startup%6*
 const usageText = `usage: proxy-capacity --clients N [options]
 
 After launch you are prompted, in this order, for:
+  -  mode             proxy or direct (only on a terminal and only without --direct);
+                      in direct mode only the test file URL and the workload options follow
   0. protocol         http or socks5 (only on a terminal and only without --protocol)
   1. proxy host       gateway host name or IP (not the exit IP from the dashboard)
   2. proxy port       gateway proxy port for the selected protocol
@@ -104,6 +122,22 @@ options:
   --startup D                  bounded startup period; tunnels open during its first 5/6 (default 30s, at most 1h)
   --progress-interval D        progress line interval (default 5s)
   --results-dir DIR            report directory (default: results/ next to the binary)
+  --steps N1,N2,...            stepped load: cumulative client counts per step, strictly increasing, 2-20
+                               steps (replaces --clients, --startup and --duration; flags only). Earlier
+                               clients keep running; each step opens only its new clients' tunnels
+  --step-ramp D                time over which a step's new clients open their tunnels (default 30s)
+  --step-duration D            measurement time of each step after its ramp (default 3m)
+  --knee-latency-factor X      stepped: a step fails when its canary p95 exceeds both X times step 1's p95
+                               and step 1's p95 plus --knee-latency-floor (default 2, range 1-100)
+  --knee-latency-floor D       stepped: see --knee-latency-factor (default 100ms, at most 1m)
+  --stop-at-knee=true|false    stepped: end the run right after the first step that is not ok (default true)
+  --workload slow|hold         slow: paced downloads (default); hold: open the tunnels and keep them mostly
+                               idle with a tiny keep-alive probe, to measure connection capacity and idle-
+                               tunnel survival (asked on a terminal when omitted; --mbps-per-client unused)
+  --hold-probe-interval D      hold: probe each tunnel every D with Range: bytes=0-0 (default 30s, 100ms-1h)
+  --direct                     control run: the same workload straight to the file server, no proxy and no
+                               credentials (asked as "Mode" on a terminal when omitted); run it first to
+                               check the test bench
   --protocol http|socks5       proxy protocol for all tunnels (default http; asked interactively when omitted on a terminal)
   --ca-file FILE               extra PEM CA to trust for an https file URL (system CAs still apply)
   --gen-max-drop-ratio X       generator self-check: steady kernel receive-queue drops / segments received above X
@@ -156,6 +190,15 @@ func parseFlagsSet(args []string, out io.Writer) (Config, map[string]bool, error
 	fs.Float64Var(&cfg.GenMaxDropRatio, "gen-max-drop-ratio", defaultGenMaxDropRatio, "")
 	fs.IntVar(&cfg.GenMaxPressures, "gen-max-pressures", defaultGenMaxPressures, "")
 	fs.Var(labelFlag{&cfg.Labels}, "label", "")
+	fs.BoolVar(&cfg.Direct, "direct", false, "")
+	fs.StringVar(&cfg.Workload, "workload", workloadSlow, "")
+	fs.DurationVar(&cfg.HoldProbeInterval, "hold-probe-interval", defaultHoldProbeInterval, "")
+	fs.Var(stepsFlag{&cfg.Steps}, "steps", "")
+	fs.DurationVar(&cfg.StepRamp, "step-ramp", defaultStepRamp, "")
+	fs.DurationVar(&cfg.StepDuration, "step-duration", defaultStepDuration, "")
+	fs.Float64Var(&cfg.KneeLatencyFactor, "knee-latency-factor", defaultKneeLatencyFactor, "")
+	fs.DurationVar(&cfg.KneeLatencyFloor, "knee-latency-floor", defaultKneeLatencyFloor, "")
+	fs.BoolVar(&cfg.StopAtKnee, "stop-at-knee", true, "")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -172,6 +215,7 @@ func parseFlagsSet(args []string, out io.Writer) (Config, map[string]bool, error
 		return cfg, set, fmt.Errorf("unexpected positional argument(s); credentials and the file URL are entered interactively")
 	}
 	cfg.Protocol = strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	cfg.Workload = strings.ToLower(strings.TrimSpace(cfg.Workload))
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	// Each field is checked on its own now, except a missing --clients (it
 	// may still be asked). Cross-field limits are checked here only when
@@ -183,6 +227,32 @@ func parseFlagsSet(args []string, out io.Writer) (Config, map[string]bool, error
 		if err := cfg.fieldError(f); err != nil {
 			return cfg, set, err
 		}
+	}
+	if cfg.Steps != nil {
+		// --steps replaces --clients, --startup and --duration.
+		for _, f := range []string{fieldClients, fieldStartup, fieldDuration} {
+			if set[f] {
+				return cfg, set, fmt.Errorf("--%s cannot be combined with --steps (use --step-ramp and --step-duration; the largest step is the client count)", f)
+			}
+		}
+		cfg.Clients = cfg.Steps.Max()
+		set[fieldClients] = true // known: never asked, checked like a flag
+	}
+	for _, f := range []string{"step-ramp", "step-duration", "knee-latency-factor", "knee-latency-floor", "stop-at-knee"} {
+		if set[f] && cfg.Steps == nil {
+			return cfg, set, fmt.Errorf("--%s needs --steps", f)
+		}
+	}
+	if cfg.Steps != nil {
+		if err := cfg.stepError(); err != nil {
+			return cfg, set, err
+		}
+	}
+	if set[fieldHoldInterval] && set[fieldWorkload] && cfg.Workload != workloadHold {
+		return cfg, set, errors.New("--hold-probe-interval needs --workload hold")
+	}
+	if cfg.Direct && set[fieldProtocol] {
+		return cfg, set, errors.New("--protocol cannot be combined with --direct (a direct control run uses no proxy)")
 	}
 	if allSet(set, crossFields) {
 		if err := cfg.crossFieldError(); err != nil {
@@ -214,9 +284,11 @@ const (
 	fieldMaxErrorRate = "max-error-rate"
 	fieldGenDropRatio = "gen-max-drop-ratio"
 	fieldGenPressures = "gen-max-pressures"
+	fieldWorkload     = "workload"
+	fieldHoldInterval = "hold-probe-interval"
 )
 
-var allFields = []string{fieldClients, fieldConns, fieldMbps, fieldDuration, fieldStartup, fieldProgress, fieldProtocol, fieldMaxErrorRate, fieldGenDropRatio, fieldGenPressures}
+var allFields = []string{fieldClients, fieldConns, fieldMbps, fieldDuration, fieldStartup, fieldProgress, fieldProtocol, fieldMaxErrorRate, fieldGenDropRatio, fieldGenPressures, fieldWorkload, fieldHoldInterval}
 
 // fieldError validates one field independently of every other field.
 func (c Config) fieldError(name string) error {
@@ -264,6 +336,14 @@ func (c Config) fieldError(name string) error {
 		if c.Protocol != "" && c.Protocol != protoHTTP && c.Protocol != protoSOCKS5 {
 			return errors.New("--protocol must be http or socks5")
 		}
+	case fieldWorkload:
+		if c.Workload != workloadSlow && c.Workload != workloadHold {
+			return errors.New("--workload must be slow or hold")
+		}
+	case fieldHoldInterval:
+		if c.HoldProbeInterval < 100*time.Millisecond || c.HoldProbeInterval > time.Hour {
+			return errors.New("--hold-probe-interval must be a duration from 100ms to 1h, such as 30s")
+		}
 	case fieldGenDropRatio:
 		if !(c.GenMaxDropRatio >= 0 && c.GenMaxDropRatio < 1) {
 			return errors.New("--gen-max-drop-ratio must be a fraction from 0 up to (not including) 1, such as 0.0001")
@@ -281,13 +361,31 @@ func (c Config) fieldError(name string) error {
 	return nil
 }
 
+// stepError validates the stepped-load timing (the plan itself is checked
+// when --steps is parsed).
+func (c Config) stepError() error {
+	switch {
+	case c.StepRamp <= 0 || c.StepRamp > maxStartup:
+		return fmt.Errorf("--step-ramp must be a positive duration of at most %s", maxStartup)
+	case c.StepDuration <= 0 || c.StepDuration > maxDuration:
+		return fmt.Errorf("--step-duration must be a positive duration of at most %s", maxDuration)
+	case time.Duration(len(c.Steps.Counts))*(c.StepRamp+c.StepDuration) > maxDuration:
+		return fmt.Errorf("a stepped run must last at most %s in total", maxDuration)
+	case !(c.KneeLatencyFactor >= 1 && c.KneeLatencyFactor <= maxKneeLatencyFactor):
+		return fmt.Errorf("--knee-latency-factor must be a number from 1 to %d, such as 2", maxKneeLatencyFactor)
+	case c.KneeLatencyFloor < 0 || c.KneeLatencyFloor > time.Minute:
+		return errors.New("--knee-latency-floor must be a duration from 0 to 1m, such as 100ms")
+	}
+	return nil
+}
+
 // crossFieldError checks the limits that depend on several fields. It is
 // meaningful only once every field involved holds its final value.
 func (c Config) crossFieldError() error {
 	switch {
 	case c.TotalTunnels() > maxTotalTunnels:
 		return fmt.Errorf("total tunnels (clients x connections-per-client) must be at most %d", maxTotalTunnels)
-	case c.BytesPerSecPerTunnel() < 1:
+	case c.Workload != workloadHold && c.BytesPerSecPerTunnel() < 1: // hold sends no payload
 		return errors.New("per-tunnel rate is below 1 byte/s; raise --mbps-per-client or lower --connections-per-client")
 	}
 	return nil

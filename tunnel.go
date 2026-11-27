@@ -29,19 +29,28 @@ const (
 const (
 	protoHTTP   = "http"
 	protoSOCKS5 = "socks5"
+	// protoDirect is the control mode (--direct): plain TCP straight to the
+	// file server, no proxy, no credentials.
+	protoDirect = "direct"
 )
 
 // handshakeLabel names the proxy handshake step of protocol proto for
 // human-readable output ("CONNECT" or "SOCKS5").
 func handshakeLabel(proto string) string {
-	if proto == protoSOCKS5 {
+	switch proto {
+	case protoSOCKS5:
 		return "SOCKS5"
+	case protoDirect:
+		return "direct"
 	}
 	return "CONNECT"
 }
 
 // protocolDescription is the report's target protocol line.
 func protocolDescription(proto string) string {
+	if proto == protoDirect {
+		return "direct to the file server (control run, no proxy); HTTP/1.1 on each connection; no HTTP/2; no compression"
+	}
 	if proto == protoSOCKS5 {
 		return "SOCKS5 (RFC 1928, username/password auth RFC 1929); HTTP/1.1 inside each tunnel; no HTTP/2; no compression"
 	}
@@ -60,9 +69,10 @@ type Endpoint struct {
 	DisplayURL string
 }
 
-// Dialer opens explicit HTTP CONNECT or SOCKS5 tunnels through the supplied proxy. It
-// never consults HTTP_PROXY/HTTPS_PROXY/NO_PROXY and never connects to the
-// target directly.
+// Dialer opens explicit HTTP CONNECT or SOCKS5 tunnels through the supplied
+// proxy. It never consults HTTP_PROXY/HTTPS_PROXY/NO_PROXY and connects to
+// the target directly only in the --direct control mode (direct = true),
+// where proxyAddr is the file server's own host:port.
 type Dialer struct {
 	ep         Endpoint
 	proxyAddr  string
@@ -73,6 +83,7 @@ type Dialer struct {
 	// is the prebuilt CONNECT request. socks selects SOCKS5 instead of HTTP
 	// CONNECT; it is set only by enableSOCKS5.
 	socks        bool
+	direct       bool // control mode: no proxy, no handshake
 	socksAuth    []byte
 	socksConnect []byte
 	tlsConfig    *tls.Config
@@ -127,7 +138,10 @@ func newDialer(in Inputs, caFile string) (*Dialer, error) {
 		socksAuth:  socksAuthRequest(in.Username, in.Password),
 	}
 	d.getRequest = d.buildGET("")
-	if in.Protocol == protoSOCKS5 {
+	if in.Protocol == protoDirect {
+		d.direct, d.proxyAddr = true, ep.Authority
+		d.authHeader, d.socksAuth = "", nil // no credentials exist in this mode
+	} else if in.Protocol == protoSOCKS5 {
 		if err := d.enableSOCKS5(); err != nil {
 			return nil, err
 		}
@@ -178,6 +192,9 @@ var getRequestTemplate = &http.Request{Method: http.MethodGet}
 
 // protocol returns the selected proxy protocol (protoHTTP or protoSOCKS5).
 func (d *Dialer) protocol() string {
+	if d.direct {
+		return protoDirect
+	}
 	if d.socks {
 		return protoSOCKS5
 	}
@@ -203,6 +220,11 @@ func (d *Dialer) Open(ctx context.Context) (net.Conn, openTimings, error) {
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	defer stop()
 
+	if d.direct {
+		// No proxy handshake: the "tunnel" is the TCP connection itself.
+		tm.tunnel = tm.tcp
+		return d.finishOpen(ctx, raw, tm, stop)
+	}
 	hs := d.handshakeTimeout
 	if hs <= 0 {
 		hs = connectTimeout
@@ -219,7 +241,12 @@ func (d *Dialer) Open(ctx context.Context) (net.Conn, openTimings, error) {
 	}
 	tm.tunnel = time.Since(start)
 	_ = raw.SetDeadline(time.Time{})
+	return d.finishOpen(ctx, raw, tm, stop)
+}
 
+// finishOpen runs the TLS step for https (identical for every mode) and the
+// cancellation check on an established tunnel or direct connection.
+func (d *Dialer) finishOpen(ctx context.Context, raw net.Conn, tm openTimings, stop func() bool) (net.Conn, openTimings, error) {
 	conn := raw
 	if d.tlsConfig != nil {
 		t0 := time.Now()

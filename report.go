@@ -55,9 +55,17 @@ type Report struct {
 	Generator    GeneratorReport     `json:"generator"`
 	GenHealth    GeneratorHealth     `json:"generator_health"`
 	Timeline     []TimelinePoint     `json:"timeline"`
+	// Steps is present only for a stepped run (--steps): one entry per step
+	// whose measurement window began, measurement window only.
+	Steps []StepReport `json:"steps,omitempty"`
+	// Hold is present only for the hold workload.
+	Hold *HoldReport `json:"hold,omitempty"`
+	// Knee is present only for a stepped run: knee detection and capacity.
+	Knee *KneeReport `json:"knee,omitempty"`
 }
 
 type WorkloadSpec struct {
+	Kind                   string  `json:"workload"` // slow or hold
 	VirtualCustomers       int     `json:"virtual_customers"`
 	ConnectionsPerCustomer int     `json:"connections_per_customer"`
 	TotalTunnels           int     `json:"total_tunnels"`
@@ -206,6 +214,7 @@ type TimelinePoint struct {
 	// Generator kernel TCP state at the end of the interval (-1: unavailable).
 	TCPMemPages    int64 `json:"tcp_mem_pages"`
 	TCPRcvQDropCum int64 `json:"tcp_rcvq_drop_cumulative"`
+	Step           int   `json:"step,omitempty"` // stepped runs: 1-based step of the interval
 }
 
 func overlap(a, b interval) time.Duration {
@@ -230,12 +239,12 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 		Preflight: pf, Notes: reportNotes, ErrorSamples: map[string][]string{},
 	}
 	rep.Workload = WorkloadSpec{
-		VirtualCustomers: cfg.Clients, ConnectionsPerCustomer: cfg.ConnsPerClient, TotalTunnels: total,
+		Kind: cfg.Workload, VirtualCustomers: cfg.Clients, ConnectionsPerCustomer: cfg.ConnsPerClient, TotalTunnels: total,
 		MbpsPerCustomer: cfg.MbpsPerClient, BytesPerSecPerCustomer: round3(cfg.BytesPerSecPerClient()),
 		BytesPerSecPerTunnel: round3(cfg.BytesPerSecPerTunnel()), TotalMbps: round3(cfg.TotalMbps()),
-		TotalBytesPerSec: round3(cfg.TotalBytesPerSec()), StartupSeconds: cfg.Startup.Seconds(),
-		RampSeconds: cfg.rampSpread().Seconds(), SteadySecondsPlanned: cfg.Duration.Seconds(),
-		ApproxSteadyPayload: int64(cfg.TotalBytesPerSec() * cfg.Duration.Seconds()),
+		TotalBytesPerSec: round3(cfg.TotalBytesPerSec()), StartupSeconds: r.plannedStartup().Seconds(),
+		RampSeconds: r.plannedRampSpread().Seconds(), SteadySecondsPlanned: r.plannedSteady().Seconds(),
+		ApproxSteadyPayload: int64(cfg.TotalBytesPerSec() * r.plannedSteady().Seconds()),
 		PassThreshold:       passThreshold, Units: "decimal: 1 Mbit/s = 1,000,000 bit/s = 125,000 bytes/s",
 	}
 	rep.Target = TargetInfo{
@@ -260,6 +269,8 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 	custDrops := make([]int, nc)
 	custDowns := make([][]interval, nc)
 	var allDowns []interval
+	var slotDowns [][]interval // per slot, in r.slots order (for steps)
+	active := r.activeClients()
 	for _, s := range r.slots {
 		s.mu.Lock()
 		ivs := append([]interval(nil), s.downs...)
@@ -269,6 +280,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 		everUp, drops := s.everUp, s.drops
 		s.mu.Unlock()
 		custDowns[s.customer] = append(custDowns[s.customer], ivs...)
+		slotDowns = append(slotDowns, ivs)
 		allDowns = append(allDowns, ivs...)
 		downAtEnd := false
 		for _, iv := range ivs {
@@ -278,11 +290,15 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 				downAtEnd = true
 			}
 		}
-		if !everUp {
-			rep.Tunnels.NeverEstablished++
-		}
-		if downAtEnd {
-			rep.Tunnels.DownAtEnd++
+		// Stepped runs count only clients of steps that ran (all clients for
+		// a normal run, where activeClients is the full count).
+		if s.customer < active {
+			if !everUp {
+				rep.Tunnels.NeverEstablished++
+			}
+			if downAtEnd {
+				rep.Tunnels.DownAtEnd++
+			}
 		}
 		custDrops[s.customer] += drops
 	}
@@ -310,8 +326,8 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 			p.TunnelAvailabilityPct = round3(100 * (1 - missing.Seconds()/(float64(total)*d.Seconds())))
 		}
 	}
-	fill(&rep.Startup, &r.m[phaseStartup], startupWin, missStartup, cfg.Startup)
-	fill(&rep.Steady.PhaseReport, &r.m[phaseSteady], steadyWin, missSteady, cfg.Duration)
+	fill(&rep.Startup, &r.m[phaseStartup], startupWin, missStartup, r.plannedStartup())
+	fill(&rep.Steady.PhaseReport, &r.m[phaseSteady], steadyWin, missSteady, r.plannedSteady())
 
 	// Startup payload and live counts from the progress intervals.
 	for _, iv := range r.intervals {
@@ -347,7 +363,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 	*crit = CriteriaReport{
 		ThresholdFraction: passThreshold, WindowSeconds: r.window.Seconds(), SamplingResolutionS: r.resolution.Seconds(),
 		DeficitLimitSeconds: r.deficitLimit.Seconds(), DeficitBelowLive: round3(passThreshold * float64(cfg.ConnsPerClient)),
-		NotEvaluated: []string{}, Violations: []Violation{}, MaxErrorRate: cfg.MaxErrorRate,
+		NotEvaluated: []string{}, Violations: []Violation{}, MaxErrorRate: cfg.MaxErrorRate, ThroughputApplicable: !cfg.isHold(),
 	}
 	if hasSteady {
 		// See CriteriaReport for the formula. Every error has a unit: a
@@ -356,7 +372,10 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 		sm := &r.m[phaseSteady]
 		crit.ErrorRateErrors = sm.failures + sm.drops - sm.cleanCloses
 		crit.ErrorRateCarried = r.carried
-		crit.ErrorRateUnits = sm.attempts + sm.requests + r.carried
+		// Hold: every probe is a unit; a failed probe ends its tunnel and is
+		// counted once, as that abnormal drop. Slow runs have no probes.
+		crit.ErrorRateProbes = sm.probes
+		crit.ErrorRateUnits = sm.attempts + sm.requests + sm.probes + r.carried
 		crit.ErrorRateEvaluated = true
 		switch {
 		case crit.ErrorRateUnits > 0:
@@ -367,9 +386,12 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 		crit.ErrorRateExceeded = crit.ErrorRate > cfg.MaxErrorRate
 	}
 	if hasSteady && steadySecs > 0 {
-		crit.WindowEvaluated = steadyDur >= r.window
+		crit.WindowEvaluated = steadyDur >= r.window && crit.ThroughputApplicable
 		crit.DeficitEvaluated = steadyDur >= r.deficitLimit
-		if !crit.WindowEvaluated {
+		if !crit.ThroughputApplicable {
+			crit.NotEvaluated = append(crit.NotEvaluated,
+				"throughput criteria (average payload rate, worst-window rate, aggregate payload): not applicable to the hold workload")
+		} else if !crit.WindowEvaluated {
 			crit.NotEvaluated = append(crit.NotEvaluated, fmt.Sprintf(
 				"worst-window throughput: steady state lasted %s, shorter than the %s window; not evaluated (whole-period averages still apply)",
 				steadyDur.Round(time.Second), r.window))
@@ -413,7 +435,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 					Customer: i + 1, Criterion: name, Measured: round3(measured), Threshold: round3(threshold), Unit: unit, AtSteadyS: at,
 				})
 			}
-			if ratio < passThreshold {
+			if ratio < passThreshold && crit.ThroughputApplicable {
 				violate(critAvgRate, mbps, rateThr, "Mbit/s", nil)
 			}
 			if avgLive < passThreshold*k {
@@ -487,7 +509,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 			ElapsedS: round3(iv.end.Sub(r.t0).Seconds()), Phase: iv.phase.String(), LiveTunnels: iv.live,
 			Mbps: round3(float64(sum) * 8 / secs / 1e6), MinCustomerMbps: round3(minC),
 			ErrorsCum: iv.errorsCum, ReconnectsCum: iv.reconnCum, ProcessCPUPct: round3(iv.sys.ProcCPUPct),
-			TCPMemPages: iv.tcpMemPages, TCPRcvQDropCum: iv.rcvqDropCum,
+			TCPMemPages: iv.tcpMemPages, TCPRcvQDropCum: iv.rcvqDropCum, Step: r.intervalStep(iv),
 		})
 	}
 	if r.canary != nil {
@@ -495,8 +517,18 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 	}
 	rep.GenHealth = r.generatorHealth(hasSteady, rep.Generator)
 	rep.Run = r.runInfo(end)
+	if cfg.isHold() {
+		rep.Hold = r.holdReport(rep)
+	}
+	if cfg.Steps != nil {
+		rep.Steps = r.stepReports(slotDowns)
+	}
 	rep.Status, rep.Reasons, rep.Warnings = verdict(rep, hasSteady)
-	applyGeneratorVerdict(rep)
+	if cfg.Steps == nil {
+		applyGeneratorVerdict(rep)
+	} else {
+		r.applySteppedVerdict(rep, interrupted, hasSteady)
+	}
 	return rep
 }
 
@@ -572,13 +604,13 @@ func verdict(rep *Report, hasSteady bool) (string, []string, []string) {
 		reasons = append(reasons, s)
 	}
 	if hasSteady {
-		if st.PayloadBytes == 0 {
+		if st.PayloadBytes == 0 && rep.Criteria.ThroughputApplicable {
 			fail("no payload was delivered during steady state")
 		}
 		for _, s := range criterionReasons(rep) {
 			fail(s)
 		}
-		if st.AchievedRatio < passThreshold {
+		if st.AchievedRatio < passThreshold && rep.Criteria.ThroughputApplicable {
 			fail(fmt.Sprintf("aggregate payload was %.1f%% of requested (%.2f of %.2f Mbit/s)", st.AchievedRatio*100, st.AvgMbps, w.TotalMbps))
 		}
 	}
@@ -725,7 +757,11 @@ func writeReports(dir string, rep *Report) (jsonPath, txtPath string, err error)
 	if id == "" {
 		id = rep.StartedAt.UTC().Format("20060102T150405Z")
 	}
-	base := filepath.Join(dir, fmt.Sprintf("proxy-capacity-%s-%dc", id, rep.Workload.VirtualCustomers))
+	suffix := ""
+	if rep.Run.Mode == modeDirect {
+		suffix = "-direct"
+	}
+	base := filepath.Join(dir, fmt.Sprintf("proxy-capacity-%s-%dc%s", id, rep.Workload.VirtualCustomers, suffix))
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		return "", "", err
@@ -778,4 +814,22 @@ func applyGeneratorVerdict(rep *Report) {
 	lead := []string{"generator SUSPECT (the proxy criteria alone gave " + rep.Status + "): " + strings.Join(h.Reasons, "; ")}
 	rep.Reasons = append(lead, rep.Reasons...)
 	rep.Status = statusInvalid
+}
+
+// applySteppedVerdict replaces the status of a stepped run with the knee
+// logic. The existing criteria, steady_state and generator_health stay as
+// informational detail: their reasons become warnings.
+func (r *Runner) applySteppedVerdict(rep *Report, interrupted, hasSteady bool) {
+	k := evaluateSteps(rep.Steps, kneeThresholds(r.cfg))
+	k.StopAtKnee, k.StoppedAtKnee = r.cfg.StopAtKnee, r.stoppedAtKnee
+	rep.Knee = &k
+	if hasSteady {
+		for _, s := range rep.Reasons {
+			rep.Warnings = append(rep.Warnings, "last-step criteria (informational, not part of the stepped status): "+s)
+		}
+	} else if r.stoppedAtKnee {
+		note := fmt.Sprintf("all last-step criteria and the run-level generator check: the run stopped at the knee (step %d); see steps and knee", k.KneeStep)
+		rep.Criteria.NotEvaluated = append(rep.Criteria.NotEvaluated, note)
+	}
+	rep.Status, rep.Reasons = steppedStatus(k, interrupted)
 }

@@ -221,6 +221,8 @@ const (
 	sourceFlag    = "flag"
 	sourcePrompt  = "prompt"
 	sourceDefault = "default"
+	sourceNotUsed = "not used" // e.g. the proxy endpoint in a direct control run
+	sourceSteps   = "steps"    // clients of a stepped run: the largest --steps value
 )
 
 type Param struct {
@@ -241,6 +243,8 @@ type RunMeta struct {
 // RunInfo is the JSON "run" object.
 type RunInfo struct {
 	ID         string            `json:"run_id"`
+	Mode       string            `json:"mode"`       // "proxy" or "direct" (control run)
+	Workload   string            `json:"workload"`   // "slow" or "hold"
 	StartedAt  string            `json:"started_at"` // UTC, RFC 3339
 	EndedAt    string            `json:"ended_at"`
 	Tool       ToolInfo          `json:"tool"`
@@ -264,10 +268,19 @@ func (m *RunMeta) source(name string) string {
 func runParameters(cfg Config, d *Dialer, m *RunMeta) []Param {
 	p := func(name string, v any) Param { return Param{name, v, m.source(name)} }
 	prompted := func(name string, v any) Param { return Param{name, v, sourcePrompt} }
-	return []Param{
-		p(fieldProtocol, d.protocol()),
-		prompted("proxy_host", d.ep.ProxyHost),
-		prompted("proxy_port", d.ep.ProxyPort),
+	proto := p(fieldProtocol, d.protocol())
+	proxyHost, proxyPort := prompted("proxy_host", d.ep.ProxyHost), prompted("proxy_port", d.ep.ProxyPort)
+	if d.direct {
+		// The mode decides the protocol; no proxy endpoint exists.
+		proto.Source = m.source(fieldDirect)
+		proxyHost = Param{"proxy_host", "", sourceNotUsed}
+		proxyPort = Param{"proxy_port", 0, sourceNotUsed}
+	}
+	params := []Param{
+		p(fieldDirect, d.direct),
+		proto,
+		proxyHost,
+		proxyPort,
 		prompted("file_url", d.ep.DisplayURL),
 		p(fieldClients, cfg.Clients),
 		p(fieldConns, cfg.ConnsPerClient),
@@ -275,12 +288,43 @@ func runParameters(cfg Config, d *Dialer, m *RunMeta) []Param {
 		p(fieldDuration, fmtDurationShort(cfg.Duration)),
 		p(fieldStartup, fmtDurationShort(cfg.Startup)),
 		p(fieldProgress, fmtDurationShort(cfg.ProgressInterval)),
+		p("steps", stepsValue(cfg)),
+		p("step-ramp", fmtDurationShort(cfg.StepRamp)),
+		p("step-duration", fmtDurationShort(cfg.StepDuration)),
+		p(fieldWorkload, cfg.Workload),
+		p(fieldHoldInterval, fmtDurationShort(cfg.HoldProbeInterval)),
+		p("knee-latency-factor", cfg.KneeLatencyFactor),
+		p("knee-latency-floor", fmtDurationShort(cfg.KneeLatencyFloor)),
+		p("stop-at-knee", cfg.StopAtKnee),
 		p(fieldMaxErrorRate, cfg.MaxErrorRate),
 		p(fieldGenDropRatio, cfg.GenMaxDropRatio),
 		p(fieldGenPressures, cfg.GenMaxPressures),
 		p("results-dir", cfg.ResultsDir),
 		p("ca-file", cfg.CAFile),
 	}
+	for i := range params {
+		switch name := params[i].Name; {
+		case cfg.isHold() && name == fieldMbps:
+			params[i].Source = sourceNotUsed // hold downloads nothing
+		case !cfg.isHold() && name == fieldHoldInterval:
+			params[i].Source = sourceNotUsed
+		case cfg.Steps != nil && name == fieldClients:
+			params[i].Source = sourceSteps // the largest step
+		case cfg.Steps != nil && (name == fieldDuration || name == fieldStartup):
+			params[i].Source = sourceNotUsed
+		case cfg.Steps == nil && (name == "steps" || name == "step-ramp" || name == "step-duration" ||
+			name == "knee-latency-factor" || name == "knee-latency-floor" || name == "stop-at-knee"):
+			params[i].Source = sourceNotUsed
+		}
+	}
+	return params
+}
+
+func stepsValue(cfg Config) string {
+	if cfg.Steps == nil {
+		return ""
+	}
+	return cfg.Steps.String()
 }
 
 func (r *Runner) runInfo(end time.Time) RunInfo {
@@ -293,8 +337,12 @@ func (r *Runner) runInfo(end time.Time) RunInfo {
 	if r.runID == "" {
 		r.runID = newRunID(r.t0)
 	}
+	mode := modeProxy
+	if r.d.direct {
+		mode = modeDirect
+	}
 	return RunInfo{
-		ID: r.runID, StartedAt: r.t0.UTC().Format(time.RFC3339), EndedAt: end.UTC().Format(time.RFC3339),
+		ID: r.runID, Mode: mode, Workload: r.cfg.Workload, StartedAt: r.t0.UTC().Format(time.RFC3339), EndedAt: end.UTC().Format(time.RFC3339),
 		Tool: m.Tool, Host: host, Labels: m.Labels.Map(), Parameters: runParameters(r.cfg, r.d, m),
 	}
 }

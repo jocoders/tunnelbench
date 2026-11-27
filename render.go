@@ -14,7 +14,19 @@ func renderText(rep *Report) string {
 	w, st, su, t := rep.Workload, rep.Steady, rep.Startup, rep.Tunnels
 
 	p("==================== proxy-capacity report ====================")
-	if g := rep.GenHealth; g.Suspect {
+	if rep.Run.Mode == modeDirect {
+		p("CONTROL RUN (direct, no proxy) — compare with a proxy run of the same parameters")
+	}
+	if k := rep.Knee; k != nil && k.KneeResult == stepInvalid {
+		p("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+		p("!! GENERATOR SUSPECT — results may reflect the generator, not the proxy")
+		p("!!   at the knee, step %d (%d clients):", k.KneeStep, k.KneeClients)
+		for _, r := range k.Reasons {
+			p("!!   - %s", r)
+		}
+		p("!! hint: %s", generatorSuspectHint)
+		p("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+	} else if g := rep.GenHealth; g.Suspect && rep.Knee == nil {
 		p("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
 		p("!! GENERATOR SUSPECT — results may reflect the generator, not the proxy")
 		for _, r := range g.Reasons {
@@ -28,11 +40,21 @@ func renderText(rep *Report) string {
 	}
 	renderRunInfo(p, rep.Run)
 	p("STATUS: %s", rep.Status)
+	if rep.Knee != nil {
+		p("capacity: %s", kneeLine(*rep.Knee))
+		if rep.Knee.StoppedAtKnee {
+			p("          (stopped at the knee; later steps were not run)")
+		}
+	}
 	for _, r := range rep.Reasons {
 		p("  - %s", r)
 	}
 	p("started %s, finished %s", rep.StartedAt.Format("2006-01-02 15:04:05 MST"), rep.FinishedAt.Format("15:04:05"))
-	p("proxy   %s:%d (%s; credentials not recorded)", rep.Target.ProxyHost, rep.Target.ProxyPort, protocolName(rep.Target.Protocol))
+	if rep.Target.Protocol == protoDirect {
+		p("proxy   none (direct control run to the file server)")
+	} else {
+		p("proxy   %s:%d (%s; credentials not recorded)", rep.Target.ProxyHost, rep.Target.ProxyPort, protocolName(rep.Target.Protocol))
+	}
 	size := "size unknown"
 	if rep.Preflight != nil && rep.Preflight.FileSizeBytes >= 0 {
 		size = fmtBytes(rep.Preflight.FileSizeBytes)
@@ -66,6 +88,7 @@ func renderText(rep *Report) string {
 		p("  no steady-state data")
 	}
 	renderCriteria(p, rep)
+	renderSteps(p, rep)
 	p("")
 	p("tunnel stability (whole run)")
 	p("  peak live per customer %d (configured %d); never established %d; down at end %d", t.MaxPeakPerCustomer, t.ConfiguredPerCustomer, t.NeverEstablished, t.DownAtEnd)
@@ -77,7 +100,7 @@ func renderText(rep *Report) string {
 		name string
 		l    PhaseLatency
 	}{
-		{"tunnel establishment (TCP+" + handshakeLabel(rep.Target.Protocol) + ")", rep.Latency.TunnelEstablishment},
+		{tunnelRowName(rep.Target.Protocol), rep.Latency.TunnelEstablishment},
 		{"TCP connect to gateway", rep.Latency.TCPConnect},
 		{"TLS handshake (https only)", rep.Latency.TLSHandshake},
 		{"request -> response headers", rep.Latency.FirstByte},
@@ -102,6 +125,7 @@ func renderText(rep *Report) string {
 		p("error samples (sanitized)")
 		renderSamples(p, rep.ErrorSamples)
 	}
+	renderHold(p, rep.Hold)
 	renderCanary(p, rep.Canary, rep.Target.Protocol)
 	renderGeneratorHealth(p, rep.GenHealth)
 	if len(st.Customers) > 0 {
@@ -154,11 +178,15 @@ func renderCriteria(p func(string, ...any), rep *Report) {
 	rateThr := c.ThresholdFraction * w.MbpsPerCustomer
 	p("")
 	p("pass criteria (every customer, steady state only, threshold %.0f%%)", c.ThresholdFraction*100)
+	rateState, windowState := state(true), state(c.WindowEvaluated)
+	if !c.ThroughputApplicable {
+		rateState, windowState = "NOT APPLICABLE (hold)", "NOT APPLICABLE (hold)"
+	}
 	for _, row := range [][2]string{
-		{fmt.Sprintf("average payload rate >= %.3f Mbit/s", rateThr), state(true)},
+		{fmt.Sprintf("average payload rate >= %.3f Mbit/s", rateThr), rateState},
 		{fmt.Sprintf("average live tunnels >= %.1f of %d", c.DeficitBelowLive, w.ConnectionsPerCustomer), state(true)},
 		{fmt.Sprintf("worst full %.0f s window >= %.3f Mbit/s (%.0f s byte samples)", c.WindowSeconds, rateThr, c.SamplingResolutionS),
-			state(c.WindowEvaluated)},
+			windowState},
 		{fmt.Sprintf("never < %.1f of %d tunnels live for %.0f s in a row (exact timestamps)", c.DeficitBelowLive, w.ConnectionsPerCustomer, c.DeficitLimitSeconds),
 			state(c.DeficitEvaluated)},
 	} {
@@ -171,8 +199,13 @@ func renderCriteria(p func(string, ...any), rep *Report) {
 			verdict = "EXCEEDED"
 		}
 		p("  %-72s %s", errRow, state(true))
-		p("    measured %.3f%% (%d errors / %d units, %d of them carried tunnels), threshold %.3f%%: %s",
-			c.ErrorRate*100, c.ErrorRateErrors, c.ErrorRateUnits, c.ErrorRateCarried, c.MaxErrorRate*100, verdict)
+		if c.ErrorRateProbes > 0 {
+			p("    measured %.3f%% (%d errors / %d units, %d of them hold probes and %d carried tunnels), threshold %.3f%%: %s",
+				c.ErrorRate*100, c.ErrorRateErrors, c.ErrorRateUnits, c.ErrorRateProbes, c.ErrorRateCarried, c.MaxErrorRate*100, verdict)
+		} else {
+			p("    measured %.3f%% (%d errors / %d units, %d of them carried tunnels), threshold %.3f%%: %s",
+				c.ErrorRate*100, c.ErrorRateErrors, c.ErrorRateUnits, c.ErrorRateCarried, c.MaxErrorRate*100, verdict)
+		}
 	} else {
 		p("  %-72s %s", errRow, state(false))
 	}
@@ -212,7 +245,7 @@ func renderCanary(p func(string, ...any), c CanaryReport, proto string) {
 		s    *LatencyStats
 	}{
 		{"TCP connect to gateway", c.Latency.TCPConnect},
-		{"proxy " + handshakeLabel(proto) + " reply", c.Latency.ProxyConnect},
+		{proxyReplyRowName(proto), c.Latency.ProxyConnect},
 		{"TLS handshake", c.Latency.TLSHandshake},
 		{"request -> response headers", c.Latency.ResponseHeaders},
 		{"whole successful probe", c.Latency.Total},
@@ -330,6 +363,9 @@ func renderRunInfo(p func(string, ...any), r RunInfo) {
 	p("  run id      %s", r.ID)
 	p("  tool        proxy-capacity %s", toolVersionLine(r.Tool))
 	p("  time (UTC)  %s -> %s", r.StartedAt, r.EndedAt)
+	if r.Workload != "" {
+		p("  workload    %s", r.Workload)
+	}
 	unknown := func(s string) string {
 		if s == "" {
 			return "unknown"
@@ -380,5 +416,106 @@ func renderRunInfo(p func(string, ...any), r RunInfo) {
 			head = "parameters  "
 		}
 		p("  %s%s", head, strings.Join(parts[i:min(i+4, len(parts))], "  "))
+	}
+}
+
+func tunnelRowName(proto string) string {
+	if proto == protoDirect {
+		return "connection establishment (TCP only)"
+	}
+	return "tunnel establishment (TCP+" + handshakeLabel(proto) + ")"
+}
+
+func proxyReplyRowName(proto string) string {
+	if proto == protoDirect {
+		return "proxy reply (none: direct)"
+	}
+	return "proxy " + handshakeLabel(proto) + " reply"
+}
+
+// renderSteps prints the stepped-load table (one row per measured step).
+func renderSteps(p func(string, ...any), rep *Report) {
+	if len(rep.Steps) == 0 {
+		return
+	}
+	p("")
+	p("stepped load (measurement windows only, ramps excluded; the status comes from the step results and the knee)")
+	latCol := "canary p95"
+	if rep.Workload.Kind == workloadHold {
+		latCol = " probe p95"
+	}
+	p("  step  clients  tunnels   Mbit/s target/achieved   error rate   stalls   %s   generator  result", latCol)
+	for _, s := range rep.Steps {
+		if s.Result == stepNotRun {
+			p("  %4d  %7d  %7d   %8.2f / %-8s       %8s   %6s   %10s   %-9s  not run", s.Step, s.Clients, s.Tunnels, s.TargetMbps, "-", "-", "-", "-", "-")
+			continue
+		}
+		p95 := "n/a"
+		if s.Canary.Latency != nil {
+			p95 = fmt.Sprintf("%.0f ms", s.Canary.Latency.P95)
+		}
+		if rep.Workload.Kind == workloadHold { // the hold column is the probe p95
+			p95 = "n/a"
+			if s.Probes != nil && s.Probes.Latency != nil {
+				p95 = fmt.Sprintf("%.0f ms", s.Probes.Latency.P95)
+			}
+		}
+		gen := "ok"
+		switch {
+		case s.Generator.Suspect:
+			gen = "SUSPECT"
+		case !s.Generator.Available && s.Generator.HostCPUBusyPctAvg < 0:
+			gen = "n/a"
+		}
+		result := s.Result
+		if result == "" {
+			result = "-"
+		}
+		p("  %4d  %7d  %7d   %8.2f / %-8.2f       %7.3f%%   %6d   %10s   %-9s  %s",
+			s.Step, s.Clients, s.Tunnels, s.TargetMbps, s.AchievedMbps, s.ErrorRate.Rate*100, s.BodyStalls, p95, gen, result)
+	}
+	for _, s := range rep.Steps {
+		for _, r := range s.ResultReasons {
+			p("  step %d %s: %s", s.Step, s.Result, r)
+		}
+	}
+}
+
+// renderHold prints the hold-workload block.
+func renderHold(p func(string, ...any), h *HoldReport) {
+	if h == nil {
+		return
+	}
+	p("")
+	p("hold workload (tunnels kept open; keep-alive probe Range: bytes=0-0 every %s, timeout %s)",
+		fmtDurationShort(time.Duration(h.ProbeIntervalSeconds*float64(time.Second))), fmtDurationShort(time.Duration(h.ProbeTimeoutSeconds*float64(time.Second))))
+	p("  phase    probes  failed  body bytes   p50 ms   p95 ms   p99 ms   live min/avg/max   abnormal drops")
+	for _, row := range []struct {
+		name string
+		x    HoldPhase
+		full bool
+	}{{"startup", h.Startup, false}, {"steady", h.Steady, true}} {
+		x := row.x
+		live := fmt.Sprintf("     -/%.1f/-", x.LiveTunnelsAvg)
+		if row.full {
+			live = fmt.Sprintf("%d/%.1f/%d", x.LiveTunnelsMin, x.LiveTunnelsAvg, x.LiveTunnelsMax)
+		}
+		lat := x.ProbeLatencyMs
+		p("  %-7s %7d %7d %11d %8.1f %8.1f %8.1f   %16s   %14d", row.name, x.Probes, x.ProbeFailures, x.ProbeBodyBytes,
+			lat.P50, lat.P95, lat.P99, live, x.AbnormalDrops)
+	}
+	if h.LifetimeDrops == 0 {
+		p("  tunnel lifetime at drop: no abnormal drops")
+	} else {
+		var parts []string
+		for _, b := range h.LifetimeHistogram {
+			if b.Count > 0 {
+				parts = append(parts, fmt.Sprintf("%s: %d", b.Label, b.Count))
+			}
+		}
+		p("  tunnel lifetime at drop (%d abnormal drops): %s", h.LifetimeDrops, strings.Join(parts, ", "))
+	}
+	if h.IdleTimeout != nil {
+		p("  %s", h.IdleTimeout.Text)
 	}
 }

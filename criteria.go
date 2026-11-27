@@ -41,15 +41,19 @@ type CriteriaReport struct {
 	// criteria fail such a run). Evaluated whenever steady state was reached,
 	// also for an interrupted run, which stays INCOMPLETE either way; not
 	// evaluated when steady state was never reached.
-	MaxErrorRate       float64     `json:"max_error_rate"`
-	ErrorRate          float64     `json:"steady_error_rate"`
-	ErrorRateErrors    int64       `json:"steady_error_rate_errors"`
-	ErrorRateUnits     int64       `json:"steady_error_rate_units"`
-	ErrorRateCarried   int64       `json:"steady_error_rate_carried_tunnels"`
-	ErrorRateEvaluated bool        `json:"error_rate_evaluated"`
-	ErrorRateExceeded  bool        `json:"error_rate_exceeded"`
-	NotEvaluated       []string    `json:"not_evaluated"`
-	Violations         []Violation `json:"violations"`
+	MaxErrorRate     float64 `json:"max_error_rate"`
+	ErrorRate        float64 `json:"steady_error_rate"`
+	ErrorRateErrors  int64   `json:"steady_error_rate_errors"`
+	ErrorRateUnits   int64   `json:"steady_error_rate_units"`
+	ErrorRateCarried int64   `json:"steady_error_rate_carried_tunnels"`
+	ErrorRateProbes  int64   `json:"steady_error_rate_probes"` // hold workload only (0 for slow)
+	// ThroughputApplicable is false for the hold workload: the payload-rate
+	// criteria (average and worst window) are not evaluated there.
+	ThroughputApplicable bool        `json:"throughput_criteria_applicable"`
+	ErrorRateEvaluated   bool        `json:"error_rate_evaluated"`
+	ErrorRateExceeded    bool        `json:"error_rate_exceeded"`
+	NotEvaluated         []string    `json:"not_evaluated"`
+	Violations           []Violation `json:"violations"`
 }
 
 type Violation struct {
@@ -218,8 +222,13 @@ func criterionReasons(rep *Report) []string {
 		out = append(out, s)
 	}
 	if crit.ErrorRateEvaluated && crit.ErrorRateExceeded {
-		out = append(out, fmt.Sprintf("steady-state error rate was %.3f%% (%d errors over %d units: open attempts + responses + %d tunnels carried into steady state; threshold %.3f%%)",
-			crit.ErrorRate*100, crit.ErrorRateErrors, crit.ErrorRateUnits, crit.ErrorRateCarried, crit.MaxErrorRate*100))
+		if crit.ErrorRateProbes > 0 {
+			out = append(out, fmt.Sprintf("steady-state error rate was %.3f%% (%d errors over %d units: open attempts + %d hold probes + %d tunnels carried into steady state; threshold %.3f%%)",
+				crit.ErrorRate*100, crit.ErrorRateErrors, crit.ErrorRateUnits, crit.ErrorRateProbes, crit.ErrorRateCarried, crit.MaxErrorRate*100))
+		} else {
+			out = append(out, fmt.Sprintf("steady-state error rate was %.3f%% (%d errors over %d units: open attempts + responses + %d tunnels carried into steady state; threshold %.3f%%)",
+				crit.ErrorRate*100, crit.ErrorRateErrors, crit.ErrorRateUnits, crit.ErrorRateCarried, crit.MaxErrorRate*100))
+		}
 	}
 	return out
 }

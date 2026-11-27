@@ -1,6 +1,8 @@
 // Command proxy-capacity checks whether one proxy access sustains a requested
 // number of synthetic virtual customers, each holding a fixed number of paced
-// HTTP CONNECT or SOCKS5 tunnels that download a controlled file.
+// HTTP CONNECT or SOCKS5 tunnels that download a controlled file. With
+// --direct it runs the same workload straight to the file server as a
+// control run of the test bench.
 package main
 
 import (
@@ -14,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 const (
@@ -71,6 +74,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitUsage
 	}
+	cfg.Direct = in.Protocol == protoDirect // the flag or the Mode answer
 	if err := cfg.validate(); err != nil {
 		fmt.Fprintf(stderr, "error: %v\nrun with -h for usage\n", err)
 		return exitUsage
@@ -99,7 +103,11 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		stopSignals() // a second Ctrl+C now terminates immediately
 	}()
 
-	fmt.Fprintln(stdout, "preflight: authenticating, opening one tunnel and fetching the first 64 KiB ...")
+	if d.direct {
+		fmt.Fprintln(stdout, "preflight: connecting directly to the file server (no proxy) and fetching the first 64 KiB ...")
+	} else {
+		fmt.Fprintln(stdout, "preflight: authenticating, opening one tunnel and fetching the first 64 KiB ...")
+	}
 	pf, err := preflight(ctx, d)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -155,11 +163,14 @@ func promptInputs(stdin *os.File, stdout, stderr io.Writer, cfg *Config, set map
 	}()
 	defer restoreTerminal()
 	fd := int(stdin.Fd())
-	p := &prompter{in: bufio.NewReader(stdin), out: stdout, fd: fd, tty: isTerminal(fd), protocol: cfg.Protocol}
+	p := &prompter{in: bufio.NewReader(stdin), out: stdout, fd: fd, tty: isTerminal(fd), protocol: cfg.Protocol,
+		directSet: set[fieldDirect], direct: cfg.Direct,
+		workloadSet: set[fieldWorkload], workload: cfg.Workload}
 	in, err := p.collect()
 	if err != nil {
 		return in, p.asked, err
 	}
+	cfg.Workload = in.Workload // the flag or the Workload answer
 	err = p.collectWorkload(cfg, set)
 	return in, p.asked, err
 }
@@ -180,28 +191,48 @@ func printSummary(out io.Writer, cfg Config, d *Dialer) {
 	// During startup tunnels come up linearly over the ramp: about half the
 	// full rate over the ramp, then full rate for the settle remainder.
 	startup := cfg.TotalBytesPerSec() * (cfg.rampSpread().Seconds()/2 + (cfg.Startup - cfg.rampSpread()).Seconds())
+	proxyLine := fmt.Sprintf("%s:%d via %s (HTTP/1.1 per tunnel)", d.ep.ProxyHost, d.ep.ProxyPort, protocolName(d.protocol()))
+	title := "proxy-capacity: test plan (credentials hidden)"
+	if d.direct {
+		proxyLine = fmt.Sprintf("direct to %s, no proxy (HTTP/1.1 per connection)", d.ep.Authority)
+		title = "proxy-capacity: test plan, CONTROL RUN (direct, no proxy)"
+	}
+	durationLine := fmt.Sprintf("startup %s, then steady-state measurement %s", cfg.Startup, cfg.Duration)
+	if cfg.Steps != nil {
+		total := time.Duration(len(cfg.Steps.Counts)) * (cfg.StepRamp + cfg.StepDuration)
+		durationLine = fmt.Sprintf("stepped load %s clients: each step ramps its new clients over %s, then measures %s (total %s); criteria use the last step",
+			cfg.Steps, cfg.StepRamp, cfg.StepDuration, total)
+		steady = cfg.TotalBytesPerSec() * cfg.StepDuration.Seconds()
+		startup = 0
+	}
+	if cfg.isHold() {
+		durationLine += fmt.Sprintf("; workload hold: tunnels kept open with a Range: bytes=0-0 probe every %s, no download", cfg.HoldProbeInterval)
+	}
 	fmt.Fprintf(out, `
-proxy-capacity: test plan (credentials hidden)
-  proxy                      %s:%d via %s (HTTP/1.1 per tunnel)
+%s
+  proxy                      %s
   test file                  %s
   virtual customers          %d  (synthetic groups sharing ONE proxy access, not separate customers or exit IPs)
   connections per customer   %d  -> total tunnels %d
   payload rate per customer  %.3f Mbit/s = %.0f B/s total across its tunnels (%.1f B/s per tunnel)
   payload rate total         %.3f Mbit/s = %.0f B/s
-  duration                   startup %s, then steady-state measurement %s
+  duration                   %s
   approx payload volume      %s during steady state (+ about %s during startup)
   latency canary             steady state only: 1 extra tunnel, fresh %s tunnel + %d-byte range GET every %s (not counted as workload)
   results directory          %s
 
-`, d.ep.ProxyHost, d.ep.ProxyPort, protocolName(d.protocol()), d.ep.DisplayURL,
+`, title, proxyLine, d.ep.DisplayURL,
 		cfg.Clients, cfg.ConnsPerClient, cfg.TotalTunnels(),
 		cfg.MbpsPerClient, cfg.BytesPerSecPerClient(), cfg.BytesPerSecPerTunnel(),
 		cfg.TotalMbps(), cfg.TotalBytesPerSec(),
-		cfg.Startup, cfg.Duration, fmtBytes(int64(steady)), fmtBytes(int64(startup)), handshakeLabel(d.protocol()), canaryBytes, canaryInterval, cfg.ResultsDir)
+		durationLine, fmtBytes(int64(steady)), fmtBytes(int64(startup)), handshakeLabel(d.protocol()), canaryBytes, canaryInterval, cfg.ResultsDir)
 }
 
 // protocolName is the short protocol name for human-readable output.
 func protocolName(proto string) string {
+	if proto == protoDirect {
+		return "direct, no proxy"
+	}
 	if proto == protoSOCKS5 {
 		return "SOCKS5"
 	}

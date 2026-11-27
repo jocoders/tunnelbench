@@ -115,7 +115,9 @@ func (c *canary) probe(parent context.Context) {
 		c.tcp = appendCapped(c.tcp, res.tm.tcp)
 	}
 	if res.tm.tunnel > 0 {
-		c.connect = appendCapped(c.connect, res.tm.tunnel-res.tm.tcp)
+		if !c.d.direct { // no proxy handshake in a direct control run: stays "not measured"
+			c.connect = appendCapped(c.connect, res.tm.tunnel-res.tm.tcp)
+		}
 	}
 	if res.tm.tls > 0 {
 		c.tls = appendCapped(c.tls, res.tm.tls)
@@ -248,6 +250,18 @@ type CanaryLatency struct {
 	Total           *LatencyStats `json:"successful_probe_total"`
 }
 
+// description is canaryDescription for the selected protocol; a direct
+// control run opens a fresh direct connection instead of a proxy tunnel.
+func (c *canary) description() string {
+	if c.d.protocol() == protoDirect {
+		return fmt.Sprintf("steady state only: every %s one fresh direct connection to the file server (control run, no proxy), "+
+			"a %d-byte Range GET of the same file URL, then close; at most one probe in flight (adds at most 1 connection "+
+			"and ~%d bytes of payload per probe); not counted toward virtual-customer delivery, tunnels or errors",
+			c.interval, canaryBytes, canaryBytes)
+	}
+	return fmt.Sprintf(canaryDescription, c.interval, protocolName(c.d.protocol()), canaryBytes, canaryBytes)
+}
+
 const canaryDescription = "steady state only: every %s one fresh %s tunnel through the same proxy access, " +
 	"a %d-byte Range GET of the same file URL, then close; at most one probe in flight (adds at most 1 proxy tunnel " +
 	"and ~%d bytes of payload per probe); not counted toward virtual-customer delivery, tunnels or errors"
@@ -263,7 +277,7 @@ func (c *canary) report() CanaryReport {
 		return &s
 	}
 	rep := CanaryReport{
-		Description:     fmt.Sprintf(canaryDescription, c.interval, protocolName(c.d.protocol()), canaryBytes, canaryBytes),
+		Description:     c.description(),
 		IntervalSeconds: c.interval.Seconds(), TimeoutSeconds: c.timeout.Seconds(), RangeBytes: canaryBytes,
 		Scheduled: c.scheduled, Attempted: c.attempted, Succeeded: c.succeeded, Failed: c.failed,
 		Skipped: c.skipped, AbortedAtStop: c.aborted, PayloadBytes: c.payload,

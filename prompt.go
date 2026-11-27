@@ -18,6 +18,7 @@ import (
 // memory; nothing here is written to reports or logs except host, port and
 // the sanitized file URL.
 type Inputs struct {
+	Workload  string // workloadSlow or workloadHold
 	Protocol  string // protoHTTP or protoSOCKS5
 	ProxyHost string
 	ProxyPort int
@@ -50,6 +51,13 @@ type prompter struct {
 	// protocol is the --protocol value; "" asks on a terminal and otherwise
 	// selects http, so piped input keeps its five lines.
 	protocol string
+	// directSet is true when --direct was given (direct is then its value);
+	// otherwise a terminal user is asked and piped input means proxy mode.
+	directSet, direct bool
+	// workloadSet is true when --workload was given (workload is its value);
+	// otherwise a terminal user is asked and piped input means slow.
+	workloadSet bool
+	workload    string
 	// asked records which optional questions (by flag name) were answered,
 	// for the report's per-parameter source.
 	asked map[string]bool
@@ -69,6 +77,32 @@ var errInputEnded = errors.New("input ended before all fields were entered")
 func (p *prompter) collect() (Inputs, error) {
 	var in Inputs
 	var err error
+	direct := p.direct
+	if !p.directSet && p.tty {
+		mode, err := ask(p, "Mode [proxy/direct] (default proxy): ", false, parseMode)
+		if err != nil {
+			return in, fmt.Errorf("mode: %w", err)
+		}
+		direct = mode == modeDirect
+		p.markAsked(fieldDirect)
+	}
+	in.Workload = workloadSlow
+	if p.workloadSet {
+		in.Workload = p.workload
+	} else if p.tty {
+		if in.Workload, err = ask(p, "Workload [slow/hold] (default slow): ", false, parseWorkload); err != nil {
+			return in, fmt.Errorf("workload: %w", err)
+		}
+		p.markAsked(fieldWorkload)
+	}
+	if direct {
+		// Control run: no proxy questions at all.
+		in.Protocol = protoDirect
+		if in.FileURL, err = ask(p, "Test file URL: ", false, parseFileURL); err != nil {
+			return in, fmt.Errorf("test file URL: %w", err)
+		}
+		return in, nil
+	}
 	switch {
 	case p.protocol != "":
 		in.Protocol = p.protocol
@@ -141,6 +175,32 @@ func (p *prompter) readLine(secret bool) (string, error) {
 		return "", fmt.Errorf("reading input: %w", err)
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+const (
+	modeProxy   = "proxy"
+	modeDirect  = "direct"
+	fieldDirect = "direct"
+)
+
+func parseWorkload(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", workloadSlow:
+		return workloadSlow, nil
+	case workloadHold:
+		return workloadHold, nil
+	}
+	return "", errors.New("workload must be slow or hold")
+}
+
+func parseMode(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", modeProxy:
+		return modeProxy, nil
+	case modeDirect:
+		return modeDirect, nil
+	}
+	return "", errors.New("mode must be proxy or direct")
 }
 
 func parseProtocol(s string) (string, error) {
@@ -347,6 +407,12 @@ func (p *prompter) collectWorkload(cfg *Config, set map[string]bool) error {
 	for _, st := range steps {
 		if set[st.flag] {
 			continue
+		}
+		if cfg.Steps != nil && (st.flag == fieldDuration || st.flag == fieldStartup) {
+			continue // replaced by --step-ramp / --step-duration
+		}
+		if cfg.Workload == workloadHold && st.flag == fieldMbps {
+			continue // hold downloads nothing
 		}
 		label := st.label
 		if st.def != "" {

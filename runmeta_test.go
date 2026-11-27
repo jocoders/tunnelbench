@@ -137,11 +137,14 @@ func TestRunMetadataLabelsAndRunObject(t *testing.T) {
 			v   string
 			src string
 		}{
-			"protocol": {"socks5", sourcePrompt}, "proxy_host": {"gw.example.net", sourcePrompt}, "proxy_port": {"1080", sourcePrompt},
+			"direct": {"false", sourceDefault}, "protocol": {"socks5", sourcePrompt}, "proxy_host": {"gw.example.net", sourcePrompt}, "proxy_port": {"1080", sourcePrompt},
 			"file_url": {"https://files.example.net:8443/test-100MiB.bin?QUERY-REDACTED", sourcePrompt},
 			"clients":  {"30", sourceFlag}, "connections-per-client": {"10", sourcePrompt}, "mbps-per-client": {"3", sourceDefault},
 			"duration": {"1m30s", sourceFlag}, "startup": {"30s", sourceDefault}, "progress-interval": {"5s", sourceDefault},
 			"max-error-rate": {"0.01", sourcePrompt}, "gen-max-drop-ratio": {"0.0001", sourceDefault}, "gen-max-pressures": {"2", sourceFlag},
+			"steps": {"", sourceNotUsed}, "step-ramp": {"30s", sourceNotUsed}, "step-duration": {"3m", sourceNotUsed},
+			"workload": {"slow", sourceDefault}, "hold-probe-interval": {"30s", sourceNotUsed},
+			"knee-latency-factor": {"2", sourceNotUsed}, "knee-latency-floor": {"100ms", sourceNotUsed}, "stop-at-knee": {"true", sourceNotUsed},
 			"results-dir": {"", sourceDefault}, "ca-file": {"", sourceDefault},
 		}
 		if len(run.Parameters) != len(want) {
@@ -171,7 +174,7 @@ func TestRunMetadataLabelsAndRunObject(t *testing.T) {
 		var text strings.Builder
 		renderRunInfo(func(f string, a ...any) { fmt.Fprintf(&text, f+"\n", a...) }, run)
 		for _, w := range []string{"run info", "  run id      " + run.ID, "  tool        proxy-capacity dev (", "  labels      exit=nl  worker=sha256:7ddd",
-			"parameters  protocol=socks5[prompt]", "clients=30[flag]", "mbps-per-client=3[default]", "  tcp sysctl  tcp_mem 29301 39068 58602 pages"} {
+			"parameters  direct=false[default]  protocol=socks5[prompt]", "clients=30[flag]", "mbps-per-client=3[default]", "  tcp sysctl  tcp_mem 29301 39068 58602 pages"} {
 			if !strings.Contains(text.String(), w) {
 				t.Errorf("run info lacks %q:\n%s", w, text.String())
 			}
