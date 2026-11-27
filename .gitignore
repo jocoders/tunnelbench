@@ -1,0 +1,5 @@
+/proxy-capacity
+/proxy-capacity-load
+/results/
+*.json.gz
+.env*

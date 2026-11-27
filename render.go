@@ -1,0 +1,384 @@
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func renderText(rep *Report) string {
+	var b strings.Builder
+	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w, st, su, t := rep.Workload, rep.Steady, rep.Startup, rep.Tunnels
+
+	p("==================== proxy-capacity report ====================")
+	if g := rep.GenHealth; g.Suspect {
+		p("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+		p("!! GENERATOR SUSPECT — results may reflect the generator, not the proxy")
+		for _, r := range g.Reasons {
+			p("!!   - %s", r)
+		}
+		p("!! hint: %s", generatorSuspectHint)
+		if g.StatusWithoutCheck != "" {
+			p("!! the proxy criteria alone gave %s; the status is INVALID", g.StatusWithoutCheck)
+		}
+		p("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+	}
+	renderRunInfo(p, rep.Run)
+	p("STATUS: %s", rep.Status)
+	for _, r := range rep.Reasons {
+		p("  - %s", r)
+	}
+	p("started %s, finished %s", rep.StartedAt.Format("2006-01-02 15:04:05 MST"), rep.FinishedAt.Format("15:04:05"))
+	p("proxy   %s:%d (%s; credentials not recorded)", rep.Target.ProxyHost, rep.Target.ProxyPort, protocolName(rep.Target.Protocol))
+	size := "size unknown"
+	if rep.Preflight != nil && rep.Preflight.FileSizeBytes >= 0 {
+		size = fmtBytes(rep.Preflight.FileSizeBytes)
+	}
+	p("file    %s (%s)", rep.Target.FileURL, size)
+	p("NOTE: the %d virtual customers are synthetic workload groups sharing ONE proxy access, not separately authenticated customers or distinct exit IPs.", w.VirtualCustomers)
+	p("")
+	p("requested workload")
+	p("  %d virtual customers x %d tunnels = %d tunnels", w.VirtualCustomers, w.ConnectionsPerCustomer, w.TotalTunnels)
+	p("  %.3f Mbit/s per customer (%.0f B/s; %.1f B/s per tunnel) = %.3f Mbit/s total",
+		w.MbpsPerCustomer, w.BytesPerSecPerCustomer, w.BytesPerSecPerTunnel, w.TotalMbps)
+	p("  startup %s (tunnels opened over %s), steady state %s planned",
+		secs(w.StartupSeconds), secs(w.RampSeconds), secs(w.SteadySecondsPlanned))
+	p("")
+	p("startup period (%s)", secs(su.ActualSeconds))
+	p("  tunnels live at end of startup: %d/%d", su.TunnelsLiveAtEnd, w.TotalTunnels)
+	p("  payload %s, avg %.2f Mbit/s (ramping)", fmtBytes(su.PayloadBytes), su.AvgMbps)
+	p("  connect attempts %d, failed %d; errors: %s", su.ConnectAttempts, su.FailedAttempts, orNone(topErrors(su.Errors, 8)))
+	p("")
+	p("steady state (%s measured of %s planned)", secs(st.ActualSeconds), secs(st.PlannedSeconds))
+	if st.ActualSeconds > 0 && len(st.Customers) > 0 {
+		p("  payload %s, avg %.3f of %.3f Mbit/s (%.1f%%)", fmtBytes(st.PayloadBytes), st.AvgMbps, w.TotalMbps, st.AchievedRatio*100)
+		d := st.PerCustomerMbps
+		p("  per-customer Mbit/s: min %.3f  p10 %.3f  p50 %.3f  p90 %.3f  max %.3f (target %.3f)", d.Min, d.P10, d.P50, d.P90, d.Max, w.MbpsPerCustomer)
+		p("  customers meeting every pass criterion: %d/%d -> %s", st.CustomersSustained, w.VirtualCustomers, yesNo(st.AllCustomersSustained))
+		p("  live tunnels: min %d, max %d, time-weighted avg %.2f of %d (availability %.3f%%, %.1f missing tunnel-seconds)",
+			st.LiveTunnelsMin, st.LiveTunnelsMax, st.LiveTunnelsAvg, w.TotalTunnels, st.TunnelAvailabilityPct, st.MissingTunnelSeconds)
+		p("  drops %d (clean server closes %d), reconnects %d, failed connect attempts %d", st.Drops, st.CleanServerCloses, st.Reconnects, st.FailedAttempts)
+		p("  errors: %s", orNone(topErrors(st.Errors, 8)))
+	} else {
+		p("  no steady-state data")
+	}
+	renderCriteria(p, rep)
+	p("")
+	p("tunnel stability (whole run)")
+	p("  peak live per customer %d (configured %d); never established %d; down at end %d", t.MaxPeakPerCustomer, t.ConfiguredPerCustomer, t.NeverEstablished, t.DownAtEnd)
+	p("  first establishment after schedule: %s", latLine(t.FirstEstablishmentMs))
+	p("  recovery after drop:                %s", latLine(t.RecoveryMs))
+	p("")
+	p("latency (ms)                         n       p50      p95      p99      max")
+	for _, row := range []struct {
+		name string
+		l    PhaseLatency
+	}{
+		{"tunnel establishment (TCP+" + handshakeLabel(rep.Target.Protocol) + ")", rep.Latency.TunnelEstablishment},
+		{"TCP connect to gateway", rep.Latency.TCPConnect},
+		{"TLS handshake (https only)", rep.Latency.TLSHandshake},
+		{"request -> response headers", rep.Latency.FirstByte},
+	} {
+		if row.l.All.N == 0 {
+			continue // e.g. TLS on an http:// URL
+		}
+		p("  %s", row.name)
+		for _, ph := range []struct {
+			n string
+			s LatencyStats
+		}{{"startup", row.l.Startup}, {"steady", row.l.Steady}, {"all", row.l.All}} {
+			if ph.s.N == 0 {
+				p("    %-30s %7d %9s", ph.n, 0, "-")
+				continue
+			}
+			p("    %-30s %7d %9.1f %8.1f %8.1f %8.1f", ph.n, ph.s.N, ph.s.P50, ph.s.P95, ph.s.P99, ph.s.Max)
+		}
+	}
+	if len(rep.ErrorSamples) > 0 {
+		p("")
+		p("error samples (sanitized)")
+		renderSamples(p, rep.ErrorSamples)
+	}
+	renderCanary(p, rep.Canary, rep.Target.Protocol)
+	renderGeneratorHealth(p, rep.GenHealth)
+	if len(st.Customers) > 0 {
+		p("")
+		p("per-customer steady state (worst window and deficit: see pass criteria)")
+		p("    id    Mbit/s  %% target  worst-%-3s  avg tunnels  min  deficit-s  missing-s  drops  sustained", fmt.Sprintf("%.0fs", rep.Criteria.WindowSeconds))
+		for _, c := range st.Customers {
+			worst := "n/e"
+			if c.WorstWindowMbps != nil {
+				worst = fmt.Sprintf("%.3f", *c.WorstWindowMbps)
+			}
+			p("  %4d  %8.3f  %8.1f  %9s  %11.2f  %3d  %9.1f  %9.1f  %5d  %s", c.ID, c.AvgMbps, c.AchievedRatio*100, worst,
+				c.AvgLiveTunnels, c.MinLiveTunnels, c.LongestDeficitS, c.MissingTunnelSeconds, c.Drops, yesNo(c.Sustained))
+		}
+	}
+	g := rep.Generator
+	p("")
+	p("generator (this host)")
+	p("  process CPU avg %.0f%% (steady), max %.0f%% of one core; GOMAXPROCS %d, CPUs %d", g.ProcessCPUPctAvgSteady, g.ProcessCPUPctMax, g.GOMAXPROCS, g.NumCPU)
+	if g.HostCPUBusyPctAvg >= 0 {
+		p("  host CPU busy avg %.0f%%, max %.0f%%; steal avg %.1f%%, max %.1f%%", g.HostCPUBusyPctAvg, g.HostCPUBusyPctMax, g.StealPctAvg, g.StealPctMax)
+	}
+	p("  RSS max %s, Go heap in use max %s, goroutines max %d, fd limit %d", fmtBytes(g.RSSMaxBytes), fmtBytes(int64(g.HeapInuseMaxBytes)), g.GoroutinesMax, g.FDLimit)
+	if len(rep.Warnings) > 0 {
+		p("")
+		p("warnings")
+		for _, x := range rep.Warnings {
+			p("  - %s", x)
+		}
+	}
+	p("")
+	p("notes")
+	for _, x := range rep.Notes {
+		p("  - %s", x)
+	}
+	p("STATUS: %s", rep.Status)
+	return b.String()
+}
+
+const maxViolationLines = 40
+
+func renderCriteria(p func(string, ...any), rep *Report) {
+	c, w := rep.Criteria, rep.Workload
+	state := func(ok bool) string {
+		if ok {
+			return "evaluated"
+		}
+		return "NOT EVALUATED"
+	}
+	rateThr := c.ThresholdFraction * w.MbpsPerCustomer
+	p("")
+	p("pass criteria (every customer, steady state only, threshold %.0f%%)", c.ThresholdFraction*100)
+	for _, row := range [][2]string{
+		{fmt.Sprintf("average payload rate >= %.3f Mbit/s", rateThr), state(true)},
+		{fmt.Sprintf("average live tunnels >= %.1f of %d", c.DeficitBelowLive, w.ConnectionsPerCustomer), state(true)},
+		{fmt.Sprintf("worst full %.0f s window >= %.3f Mbit/s (%.0f s byte samples)", c.WindowSeconds, rateThr, c.SamplingResolutionS),
+			state(c.WindowEvaluated)},
+		{fmt.Sprintf("never < %.1f of %d tunnels live for %.0f s in a row (exact timestamps)", c.DeficitBelowLive, w.ConnectionsPerCustomer, c.DeficitLimitSeconds),
+			state(c.DeficitEvaluated)},
+	} {
+		p("  %-72s %s", row[0], row[1])
+	}
+	errRow := fmt.Sprintf("aggregate steady error rate <= %.3f%% (failed opens + abnormal drops / opens + responses + carried tunnels)", c.MaxErrorRate*100)
+	if c.ErrorRateEvaluated {
+		verdict := "ok"
+		if c.ErrorRateExceeded {
+			verdict = "EXCEEDED"
+		}
+		p("  %-72s %s", errRow, state(true))
+		p("    measured %.3f%% (%d errors / %d units, %d of them carried tunnels), threshold %.3f%%: %s",
+			c.ErrorRate*100, c.ErrorRateErrors, c.ErrorRateUnits, c.ErrorRateCarried, c.MaxErrorRate*100, verdict)
+	} else {
+		p("  %-72s %s", errRow, state(false))
+	}
+	for _, s := range c.NotEvaluated {
+		p("  not evaluated: %s", s)
+	}
+	if len(c.Violations) == 0 {
+		p("  violations: none")
+		return
+	}
+	p("  violations (%d):", len(c.Violations))
+	for i, v := range c.Violations {
+		if i == maxViolationLines {
+			p("    ... %d more in the JSON report (criteria.violations)", len(c.Violations)-i)
+			break
+		}
+		at := ""
+		if v.AtSteadyS != nil {
+			at = " at steady+" + fmtClock(time.Duration(*v.AtSteadyS*float64(time.Second)))
+		}
+		cmp := "below"
+		if v.Criterion == critDeficit {
+			cmp = "reached limit"
+		}
+		p("    customer %d: %s %.3f %s%s (%s %.3f)", v.Customer, v.Criterion, v.Measured, v.Unit, at, cmp, v.Threshold)
+	}
+}
+
+func renderCanary(p func(string, ...any), c CanaryReport, proto string) {
+	p("")
+	p("latency canary (separate from the workload; diagnostic only, no latency SLO is certified)")
+	p("  %s", c.Description)
+	p("  probes: scheduled %d, attempted %d, succeeded %d, failed %d, skipped %d, aborted at stop %d; payload %s",
+		c.Scheduled, c.Attempted, c.Succeeded, c.Failed, c.Skipped, c.AbortedAtStop, fmtBytes(c.PayloadBytes))
+	for _, row := range []struct {
+		name string
+		s    *LatencyStats
+	}{
+		{"TCP connect to gateway", c.Latency.TCPConnect},
+		{"proxy " + handshakeLabel(proto) + " reply", c.Latency.ProxyConnect},
+		{"TLS handshake", c.Latency.TLSHandshake},
+		{"request -> response headers", c.Latency.ResponseHeaders},
+		{"whole successful probe", c.Latency.Total},
+	} {
+		if row.s == nil {
+			p("  %-28s not measured", row.name)
+			continue
+		}
+		p("  %-28s %s", row.name, latLine(*row.s))
+	}
+	p("  errors: %s", orNone(topErrors(c.Errors, 8)))
+	renderSamples(p, c.ErrorSamples)
+}
+
+func renderSamples(p func(string, ...any), samples map[string][]string) {
+	keys := make([]string, 0, len(samples))
+	for k := range samples {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, s := range samples[k] {
+			p("  %s: %s", k, s)
+		}
+	}
+}
+
+func secs(s float64) string {
+	return time.Duration(s * float64(time.Second)).Round(time.Second).String()
+}
+
+func latLine(l LatencyStats) string {
+	if l.N == 0 {
+		return "none"
+	}
+	return fmt.Sprintf("n=%d p50 %.0f ms, p95 %.0f ms, p99 %.0f ms, max %.0f ms", l.N, l.P50, l.P95, l.P99, l.Max)
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "NO"
+}
+
+func renderGeneratorHealth(p func(string, ...any), g GeneratorHealth) {
+	p("")
+	verdict := "ok"
+	switch {
+	case !g.Evaluated:
+		verdict = "not evaluated (steady state never reached)"
+	case g.Suspect:
+		verdict = "SUSPECT"
+	}
+	p("generator self-check: %s", verdict)
+	if !g.Available {
+		p("  kernel TCP counters: not available (%s)", g.UnavailableReason)
+	} else {
+		mem := "not visible"
+		if t := g.Sysctls.TCPMemPages; len(t) == 3 {
+			mem = fmt.Sprintf("%d %d %d pages", t[0], t[1], t[2])
+		}
+		p("  net.ipv4.tcp_mem %s; peak TCP memory %d pages (steady %d)", mem, g.PeakTCPMemPages, g.PeakTCPMemPagesSteady)
+		if g.Evaluated {
+			p("  steady receive-queue drop ratio %.6f (limit %.6f); memory pressures %d (limit %d)",
+				g.SteadyDropRatio, g.Thresholds.DropRatioMax, g.Steady.MemoryPressures, g.Thresholds.MemPressuresMax)
+		}
+		p("  phase     rcvq-drop  mem-pressure  rcv-pruned  ofo-drop  timeouts  retrans-segs   out-segs    in-segs")
+		for _, row := range []struct {
+			name string
+			c    tcpCounters
+		}{{"startup", g.Startup}, {"steady", g.Steady}} {
+			c := row.c
+			p("  %-8s %10d %13d %11d %9d %9d %13d %10d %10d", row.name, c.RcvQDrop, c.MemoryPressures, c.RcvPruned, c.OFODrop, c.Timeouts, c.RetransSegs, c.OutSegs, c.InSegs)
+		}
+	}
+	for _, r := range g.Reasons {
+		p("  suspect: %s", r)
+	}
+}
+
+// toolVersionLine is "<version> (commit <short>[, dirty]) <go version>".
+func toolVersionLine(t ToolInfo) string {
+	commit := "commit unknown"
+	if t.VCSRevision != "" {
+		rev := t.VCSRevision
+		if len(rev) > 12 {
+			rev = rev[:12]
+		}
+		commit = "commit " + rev
+	}
+	switch {
+	case t.VCSModified == nil:
+	case *t.VCSModified:
+		commit += ", dirty"
+	default:
+		commit += ", clean"
+	}
+	return fmt.Sprintf("%s (%s) %s", t.Version, commit, t.GoVersion)
+}
+
+func renderRunInfo(p func(string, ...any), r RunInfo) {
+	if r.ID == "" {
+		return
+	}
+	h := r.Host
+	p("run info")
+	p("  run id      %s", r.ID)
+	p("  tool        proxy-capacity %s", toolVersionLine(r.Tool))
+	p("  time (UTC)  %s -> %s", r.StartedAt, r.EndedAt)
+	unknown := func(s string) string {
+		if s == "" {
+			return "unknown"
+		}
+		return s
+	}
+	mem := "unknown"
+	if h.MemTotalBytes >= 0 {
+		mem = fmtBytes(h.MemTotalBytes)
+	}
+	fd := func(v int64) string {
+		if v < 0 {
+			return "unlimited/unknown"
+		}
+		return strconv.FormatInt(v, 10)
+	}
+	p("  host        %s, %s/%s, kernel %s", unknown(h.Hostname), h.OS, h.Arch, unknown(h.KernelRelease))
+	p("              %d logical CPUs (%s), %s RAM, open files %s soft / %s hard", h.LogicalCPUs, unknown(h.CPUModel), mem, fd(h.FDSoftLimit), fd(h.FDHardLimit))
+	tri := func(v []uint64) string {
+		if len(v) != 3 {
+			return "not visible"
+		}
+		return fmt.Sprintf("%d %d %d", v[0], v[1], v[2])
+	}
+	t := h.TCPSysctls
+	p("  tcp sysctl  tcp_mem %s pages; tcp_rmem %s; tcp_wmem %s", tri(t.TCPMemPages), tri(t.TCPRmemBytes), tri(t.TCPWmemBytes))
+	if len(r.Labels) == 0 {
+		p("  labels      none")
+	} else {
+		keys := make([]string, 0, len(r.Labels))
+		for k := range r.Labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = k + "=" + r.Labels[k]
+		}
+		p("  labels      %s", strings.Join(parts, "  "))
+	}
+	parts := make([]string, 0, len(r.Parameters))
+	for _, x := range r.Parameters {
+		parts = append(parts, fmt.Sprintf("%s=%v[%s]", x.Name, x.Value, x.Source))
+	}
+	for i := 0; i < len(parts); i += 4 {
+		head := "            "
+		if i == 0 {
+			head = "parameters  "
+		}
+		p("  %s%s", head, strings.Join(parts[i:min(i+4, len(parts))], "  "))
+	}
+}
