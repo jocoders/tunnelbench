@@ -1,3 +1,5 @@
 MemTotal:        4000000 kB
 MemFree:         1200000 kB
+MemAvailable:    2500000 kB
 SwapTotal:             0 kB
+SwapFree:              0 kB

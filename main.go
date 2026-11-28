@@ -1,4 +1,4 @@
-// Command proxy-capacity checks whether one proxy access sustains a requested
+// Command tunnelbench checks whether one proxy access sustains a requested
 // number of synthetic virtual customers, each holding a fixed number of paced
 // HTTP CONNECT or SOCKS5 tunnels that download a controlled file. With
 // --direct it runs the same workload straight to the file server as a
@@ -33,8 +33,18 @@ func main() {
 }
 
 func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "-version" || args[0] == "version") {
+		fmt.Fprint(stdout, versionText())
+		return exitPass
+	}
 	if len(args) > 0 && args[0] == "inspect" { // read-only host snapshots
 		return runInspect(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "report" { // combined Markdown report
+		return runReport(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "redact" { // shareable copies of reports
+		return runRedact(args[1:], stdout, stderr)
 	}
 	cfg, set, err := parseFlagsSet(args, stdout)
 	if errors.Is(err, flag.ErrHelp) {
@@ -202,10 +212,10 @@ func printSummary(out io.Writer, cfg Config, d *Dialer) {
 	// full rate over the ramp, then full rate for the settle remainder.
 	startup := cfg.TotalBytesPerSec() * (cfg.rampSpread().Seconds()/2 + (cfg.Startup - cfg.rampSpread()).Seconds())
 	proxyLine := fmt.Sprintf("%s:%d via %s (HTTP/1.1 per tunnel)", d.ep.ProxyHost, d.ep.ProxyPort, protocolName(d.protocol()))
-	title := "proxy-capacity: test plan (credentials hidden)"
+	title := "tunnelbench: test plan (credentials hidden)"
 	if d.direct {
 		proxyLine = fmt.Sprintf("direct to %s, no proxy (HTTP/1.1 per connection)", d.ep.Authority)
-		title = "proxy-capacity: test plan, CONTROL RUN (direct, no proxy)"
+		title = "tunnelbench: test plan, CONTROL RUN (direct, no proxy)"
 	}
 	durationLine := fmt.Sprintf("startup %s, then steady-state measurement %s", cfg.Startup, cfg.Duration)
 	if cfg.Steps != nil {

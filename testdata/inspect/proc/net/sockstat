@@ -1,0 +1,3 @@
+sockets: used 2650
+TCP: inuse 2503 orphan 0 tw 4 alloc 2510 mem 31000
+UDP: inuse 3 mem 2

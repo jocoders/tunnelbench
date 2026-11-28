@@ -97,7 +97,7 @@ func TestParseFlags(t *testing.T) {
 }
 
 func TestPromptsReadFieldsInOrderAndKeepSpecialCharacters(t *testing.T) {
-	input := strings.Join([]string{" gw.example.net ", "20000", testUser, testPass, "https://de.example.net:8443/proxy-bench/test-100MiB.bin?x=1#frag"}, "\n") + "\n"
+	input := strings.Join([]string{" gw.example.net ", "20000", testUser, testPass, "https://files.example.net:8443/bench/test-100MiB.bin?x=1#frag"}, "\n") + "\n"
 	var out bytes.Buffer
 	p := &prompter{in: bufio.NewReader(strings.NewReader(input)), out: &out}
 	in, err := p.collect()
@@ -107,7 +107,7 @@ func TestPromptsReadFieldsInOrderAndKeepSpecialCharacters(t *testing.T) {
 	if in.ProxyHost != "gw.example.net" || in.ProxyPort != 20000 || in.Username != testUser || in.Password != testPass {
 		t.Fatalf("parsed %q %d %q %q", in.ProxyHost, in.ProxyPort, in.Username, in.Password)
 	}
-	if in.FileURL.Host != "de.example.net:8443" || in.FileURL.Fragment != "" || in.FileURL.RequestURI() != "/proxy-bench/test-100MiB.bin?x=1" {
+	if in.FileURL.Host != "files.example.net:8443" || in.FileURL.Fragment != "" || in.FileURL.RequestURI() != "/bench/test-100MiB.bin?x=1" {
 		t.Fatalf("url parsed as %v", in.FileURL)
 	}
 	wantOrder := "Proxy host: Proxy port for the selected protocol: Proxy username: Proxy password (hidden): Test file URL: "

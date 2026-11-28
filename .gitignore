@@ -1,5 +1,16 @@
+# binaries
+/tunnelbench
 /proxy-capacity
-/proxy-capacity-load
+/dist/
+
+# run output and secrets
 /results/
 *.json.gz
+redact-map.json
 .env*
+
+# editors
+.idea/
+
+# redacted copies are meant to be shared
+!*.public.*

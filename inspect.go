@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// proxy-capacity inspect: read-only snapshots of a server's capacity-relevant
+// tunnelbench inspect: read-only snapshots of a server's capacity-relevant
 // state. static (settings, once before a test series) is implemented here;
 // dynamic (counters before/after each test) and diff follow. Every inspect
 // file carries the same header so a later combined report can merge the
@@ -119,6 +119,9 @@ func sysctlPath(name string) string { return "/proc/sys/" + strings.ReplaceAll(n
 const (
 	hintSlowConnections = 1000 // "rough worst-case TCP memory for N slow connections"
 	hintTCPMemHighPct   = 25   // tcp_mem max above this % of RAM is worth a remark
+	// hintSocketsPerTunnel: on a worker or exit, one proxied tunnel holds a
+	// client-side and an upstream socket.
+	hintSocketsPerTunnel = 2
 )
 
 type hintRule struct {
@@ -152,6 +155,12 @@ var staticHints = []hintRule{
 		worst := float64(hintSlowConnections) * float64(r[2]+w[2]) / 1e6
 		line := fmt.Sprintf("one connection may buffer up to %d KB received and %d KB to send; %d slow connections could need up to %.0f MB in the worst case",
 			r[2]/1024, w[2]/1024, hintSlowConnections, worst)
+		if s.Role == "worker" || s.Role == "exit" {
+			// A proxied tunnel holds two sockets: client side and upstream.
+			perTunnel := hintSocketsPerTunnel * (r[2] + w[2])
+			line = fmt.Sprintf("one connection may buffer up to %d KB received and %d KB to send; a proxied tunnel uses %d sockets (client side and upstream), so one tunnel may buffer up to %d KB and %d tunnels could need up to %.0f MB in the worst case",
+				r[2]/1024, w[2]/1024, hintSocketsPerTunnel, perTunnel/1024, hintSlowConnections, float64(hintSlowConnections)*float64(perTunnel)/1e6)
+		}
 		if m := s.triple("net.ipv4.tcp_mem"); m != nil {
 			line += fmt.Sprintf(" (tcp_mem max is %.0f MB)", float64(m[2])*float64(s.PageSizeBytes)/1e6)
 		}
@@ -283,6 +292,53 @@ type StaticProcess struct {
 	CPUMax        Reading         `json:"cpu_max"`
 	NetNS         Reading         `json:"netns"` // "host" or "own"
 	NetNSSysctls  []SysctlReading `json:"netns_sysctls,omitempty"`
+	// AppLimits are the allowlisted application-limit variables from the
+	// process environment (see envAllowed); EnvStatus says how reading went.
+	// No other variable is ever kept: environments contain secrets.
+	AppLimits []EnvVar `json:"app_limits_from_environment"`
+	EnvStatus string   `json:"environment_status"`
+}
+
+type EnvVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// Environment allowlist: exact names, plus names with an allowed prefix.
+var (
+	envAllowNames    = map[string]bool{"GOMAXPROCS": true, "GOMEMLIMIT": true, "GOGC": true}
+	envAllowPrefixes = []string{"PROXY_MAX_"} // includes PROXY_MAX_GLOBAL_CONNS
+	envValueMaxLen   = 64
+)
+
+func envAllowed(name string) bool {
+	if envAllowNames[name] {
+		return true
+	}
+	for _, p := range envAllowPrefixes {
+		if strings.HasPrefix(name, p) && len(name) > len(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// allowedEnv keeps only allowlisted variables from a NUL-separated
+// /proc/PID/environ; everything else is dropped right here.
+func allowedEnv(environ []byte) []EnvVar {
+	out := []EnvVar{}
+	for _, kv := range strings.Split(string(environ), "\x00") {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || !envAllowed(name) {
+			continue
+		}
+		if len(value) > envValueMaxLen {
+			value = value[:envValueMaxLen]
+		}
+		out = append(out, EnvVar{name, value})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 type StaticIPVS struct {
@@ -526,6 +582,12 @@ func (in inspector) processes(names []string) []StaticProcess {
 				}
 			}
 		}
+		p.AppLimits, p.EnvStatus = []EnvVar{}, readOK
+		if b, err := os.ReadFile(in.path(base + "environ")); err != nil {
+			p.EnvStatus = classifyReadErr(err)
+		} else {
+			p.AppLimits = allowedEnv(b)
+		}
 		ns := in.readlink(base + "ns/net")
 		switch {
 		case !ns.ok():
@@ -582,7 +644,7 @@ func renderStaticMarkdown(s *StaticSnapshot) string {
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	p("# inspect static — %s (%s)", s.Hostname, s.Role)
 	p("")
-	p("schema %d · %s · proxy-capacity %s", s.SchemaVersion, s.Timestamp, toolVersionLine(s.Tool))
+	p("schema %d · %s · tunnelbench %s", s.SchemaVersion, s.Timestamp, toolVersionLine(s.Tool))
 	if len(s.Labels) > 0 {
 		keys := make([]string, 0, len(s.Labels))
 		for k := range s.Labels {
@@ -663,6 +725,20 @@ func renderStaticMarkdown(s *StaticSnapshot) string {
 				mdEscape(readingText(x.Cgroup)), readingText(x.MemoryMax), readingText(x.CPUMax), readingText(x.NetNS), nsText)
 		}
 	}
+	for _, x := range s.Processes {
+		switch {
+		case x.EnvStatus != readOK:
+			p("- %s (pid %d) application limits from the environment: %s", x.Name, x.PID, x.EnvStatus)
+		case len(x.AppLimits) == 0:
+			p("- %s (pid %d) application limits from the environment: none set", x.Name, x.PID)
+		default:
+			var parts []string
+			for _, e := range x.AppLimits {
+				parts = append(parts, e.Name+"="+e.Value)
+			}
+			p("- %s (pid %d) application limits from the environment: %s", x.Name, x.PID, strings.Join(parts, " "))
+		}
+	}
 	p("")
 	p("## IPVS")
 	p("")
@@ -701,10 +777,15 @@ func writeStatic(dir string, s *StaticSnapshot, at time.Time) (jsonPath, mdPath 
 
 // ---- command line ----
 
-const inspectUsage = `usage: proxy-capacity inspect static --role generator|worker|exit|other [options]
+const inspectUsage = `usage: tunnelbench inspect static  --role generator|worker|exit|other [options]
+       tunnelbench inspect dynamic --role generator|worker|exit|other [options]
+       tunnelbench inspect diff [--results-dir DIR] BEFORE.json AFTER.json
 
-Takes a read-only snapshot of this Linux host's capacity-relevant settings
-(no counters) and explains them. Never changes anything, opens no network
+static takes a read-only snapshot of this Linux host's capacity-relevant
+settings (no counters) and explains them. dynamic takes state and counters
+(CPU, memory, TCP, interfaces, processes) — run it before and after each
+test; diff compares two dynamic snapshots of the same host (deltas, resets,
+restarted processes, and on top what grew). static and dynamic are Linux only. Never changes anything, opens no network
 connections, and works as a normal user: values it cannot read are marked
 "needs root" or "not present". Writes inspect-static-<role>-<host>-<UTC>.json
 and .md and prints the Markdown.
@@ -727,10 +808,16 @@ func splitList(s string) []string {
 	return out
 }
 
-// runInspect is "proxy-capacity inspect ...".
+// runInspect is "tunnelbench inspect ...".
 func runInspect(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "dynamic" {
+		return runInspectDynamic(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "diff" {
+		return runInspectDiff(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || (args[0] != "static" && args[0] != "-h" && args[0] != "--help" && args[0] != "help") {
-		fmt.Fprint(stderr, "error: inspect needs a subcommand: static (dynamic and diff are not implemented yet)\n\n"+inspectUsage)
+		fmt.Fprint(stderr, "error: inspect needs a subcommand: static, dynamic or diff\n\n"+inspectUsage)
 		return exitUsage
 	}
 	if args[0] != "static" {

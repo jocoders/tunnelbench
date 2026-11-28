@@ -173,7 +173,12 @@ func readProcStat() []uint64 {
 	if err != nil {
 		return nil
 	}
-	line, _, _ := strings.Cut(string(b), "\n")
+	return parseProcStat(string(b))
+}
+
+// parseProcStat parses the aggregate "cpu" line of /proc/stat text.
+func parseProcStat(text string) []uint64 {
+	line, _, _ := strings.Cut(text, "\n")
 	f := strings.Fields(line)
 	if len(f) < 9 || f[0] != "cpu" {
 		return nil

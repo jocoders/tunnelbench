@@ -176,7 +176,7 @@ func TestRunMetadataLabelsAndRunObject(t *testing.T) {
 
 		var text strings.Builder
 		renderRunInfo(func(f string, a ...any) { fmt.Fprintf(&text, f+"\n", a...) }, run)
-		for _, w := range []string{"run info", "  run id      " + run.ID, "  tool        proxy-capacity dev (", "  labels      exit=nl  worker=sha256:7ddd",
+		for _, w := range []string{"run info", "  run id      " + run.ID, "  tool        tunnelbench dev (", "  labels      exit=nl  worker=sha256:7ddd",
 			"parameters  direct=false[default]  protocol=socks5[prompt]", "clients=30[flag]", "mbps-per-client=3[default]", "  tcp sysctl  tcp_mem 29301 39068 58602 pages"} {
 			if !strings.Contains(text.String(), w) {
 				t.Errorf("run info lacks %q:\n%s", w, text.String())
@@ -201,13 +201,13 @@ func TestRunMetadataLabelsAndRunObject(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantBase := filepath.Join(dir, "proxy-capacity-"+rep.Run.ID+"-1c")
+		wantBase := filepath.Join(dir, "tunnelbench-"+rep.Run.ID+"-1c")
 		if jp != wantBase+".json" || tp != wantBase+".txt" {
 			t.Fatalf("report files %s %s, want %s.{json,txt}", jp, tp, wantBase)
 		}
 		b, _ := os.ReadFile(jp)
 		var back Report
-		if err := json.Unmarshal(b, &back); err != nil || back.Run.ID != rep.Run.ID || back.Status == "" || back.Tool != "proxy-capacity" {
+		if err := json.Unmarshal(b, &back); err != nil || back.Run.ID != rep.Run.ID || back.Status == "" || back.Tool != "tunnelbench" {
 			t.Fatalf("JSON round trip: %v %+v", err, back.Run)
 		}
 	})

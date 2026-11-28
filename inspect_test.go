@@ -155,7 +155,7 @@ func TestInspectStatic(t *testing.T) {
 		}
 		want := map[string][]string{
 			"tcp_mem":               {"TCP may use up to 1536 MB (38% of RAM); pressure (buffer trimming) starts at 512 MB — more than 25% of RAM can go to socket buffers (tcp_mem in 4096-byte pages)"},
-			"tcp_rmem_wmem":         {"one connection may buffer up to 6144 KB received and 4096 KB to send; 1000 slow connections could need up to 10486 MB in the worst case (tcp_mem max is 1536 MB)"},
+			"tcp_rmem_wmem":         {"one connection may buffer up to 6144 KB received and 4096 KB to send; a proxied tunnel uses 2 sockets (client side and upstream), so one tunnel may buffer up to 20480 KB and 1000 tunnels could need up to 20972 MB in the worst case (tcp_mem max is 1536 MB)"},
 			"ip_local_port_range":   {"28232 local ports (32768-60999) = at most 28232 concurrent outbound connections from one source IP to one destination IP:port"},
 			"conntrack":             {"conntrack is not loaded: no connection-tracking limit"},
 			"accept_backlog":        {"a listener can queue at most 4096 accepted and 1024 half-open connections in a burst (somaxconn, tcp_max_syn_backlog)"},

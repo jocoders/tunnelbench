@@ -12,7 +12,7 @@ import (
 // PROXY_CAPACITY_FIXTURE_SECONDS=N it serves the local fixture proxy and a
 // 100 MiB file for N seconds and writes the five prompt answers to the file
 // named by PROXY_CAPACITY_FIXTURE_INPUT, so the real binary can be
-// load-checked locally:  ./proxy-capacity --clients 30 ... < "$INPUT"
+// load-checked locally:  ./tunnelbench --clients 30 ... < "$INPUT"
 // Optional: PROXY_CAPACITY_FIXTURE_LISTEN (proxy listen address, default
 // 127.0.0.1:0) and PROXY_CAPACITY_FIXTURE_HOST (proxy host to advertise).
 func TestServeFixtures(t *testing.T) {

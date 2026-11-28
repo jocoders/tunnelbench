@@ -239,7 +239,7 @@ func (r *Runner) buildReport(end time.Time, interrupted, workersStopped bool, pf
 	cfg := r.cfg
 	nc, total := len(r.customers), len(r.slots)
 	rep := &Report{
-		Tool: "proxy-capacity", StartedAt: r.t0, FinishedAt: end, Interrupted: interrupted,
+		Tool: toolName, StartedAt: r.t0, FinishedAt: end, Interrupted: interrupted,
 		Preflight: pf, Notes: reportNotes, ErrorSamples: map[string][]string{},
 	}
 	rep.Workload = WorkloadSpec{
@@ -674,7 +674,7 @@ func verdict(rep *Report, hasSteady bool) (string, []string, []string) {
 			g.ProcessCPUPctAvgSteady, g.HostCPUBusyPctAvg))
 	}
 	if g.StealPctAvg >= 10 {
-		warnings = append(warnings, fmt.Sprintf("high CPU steal on the generator VPS (avg %.0f%%)", g.StealPctAvg))
+		warnings = append(warnings, fmt.Sprintf("high CPU steal on the generator host (avg %.0f%%)", g.StealPctAvg))
 	}
 	if !g.WorkersStoppedCleanly {
 		warnings = append(warnings, "some tunnel workers did not stop within the shutdown grace period")
@@ -786,7 +786,7 @@ func writeReports(dir string, rep *Report) (jsonPath, txtPath string, err error)
 	if rep.Run.Mode == modeDirect {
 		suffix = "-direct"
 	}
-	base := filepath.Join(dir, fmt.Sprintf("proxy-capacity-%s-%dc%s", id, rep.Workload.VirtualCustomers, suffix))
+	base := filepath.Join(dir, fmt.Sprintf("tunnelbench-%s-%dc%s", id, rep.Workload.VirtualCustomers, suffix))
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		return "", "", err

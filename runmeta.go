@@ -16,8 +16,21 @@ import (
 	"unicode/utf8"
 )
 
-// version is set at build time with -ldflags "-X main.version=v1.2.3".
-var version = "dev"
+// version, commit and buildDate are set at build time, e.g.
+// -ldflags "-X main.version=v0.1.0 -X main.commit=abc1234 -X main.buildDate=2026-11-27T12:00:00Z".
+// Without them the commit and time come from the Go build info when available.
+var (
+	version   = "dev"
+	commit    = ""
+	buildDate = ""
+)
+
+// toolName is the binary and report name; legacyToolName is the name of
+// the tool before v0.1.0, whose reports report and redact still read.
+const (
+	toolName       = "tunnelbench"
+	legacyToolName = "proxy-capacity"
+)
 
 // ---- labels (--label key=value, repeatable) ----
 
@@ -108,15 +121,18 @@ type ToolInfo struct {
 	VCSModified *bool  `json:"vcs_modified"` // dirty tree; null when unknown
 	VCSTime     string `json:"vcs_time"`
 	GoVersion   string `json:"go_version"`
+	BuildDate   string `json:"build_date,omitempty"` // from -ldflags, when set
 }
 
 func toolInfo() ToolInfo {
-	t := ToolInfo{Version: version, GoVersion: runtime.Version()}
+	t := ToolInfo{Version: version, GoVersion: runtime.Version(), VCSRevision: commit, BuildDate: buildDate}
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range bi.Settings {
 			switch s.Key {
 			case "vcs.revision":
-				t.VCSRevision = s.Value
+				if t.VCSRevision == "" {
+					t.VCSRevision = s.Value
+				}
 			case "vcs.modified":
 				v := s.Value == "true"
 				t.VCSModified = &v
@@ -392,4 +408,27 @@ func (r *Runner) clockTag(elapsed time.Duration) string {
 		return "repeat " + l + " " + fmtClock(elapsed)
 	}
 	return fmtClock(elapsed)
+}
+
+// versionText is the --version output.
+func versionText() string {
+	t := toolInfo()
+	c := t.VCSRevision
+	if len(c) > 12 {
+		c = c[:12]
+	}
+	if c == "" {
+		c = "unknown"
+	}
+	if t.VCSModified != nil && *t.VCSModified {
+		c += "-dirty"
+	}
+	date := t.BuildDate
+	if date == "" {
+		date = t.VCSTime
+	}
+	if date == "" {
+		date = "unknown"
+	}
+	return fmt.Sprintf("%s %s (commit %s, built %s, %s)\n", toolName, t.Version, c, date, t.GoVersion)
 }

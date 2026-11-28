@@ -156,7 +156,7 @@ type MetricSummary struct {
 	Unstable bool     `json:"unstable"`
 }
 
-// SummaryReport is proxy-capacity-<group_id>-summary.json.
+// SummaryReport is tunnelbench-<group_id>-summary.json.
 type SummaryReport struct {
 	Tool        string            `json:"tool"`
 	GroupID     string            `json:"group_id"`
@@ -262,7 +262,7 @@ func summaryStatus(rows []RepeatRow, planned int, interrupted bool) (string, []s
 
 // buildSummary assembles the summary from the rows and the first report.
 func buildSummary(cfg Config, groupID string, rows []RepeatRow, first *Report, interrupted bool, started, finished time.Time) *SummaryReport {
-	s := &SummaryReport{Tool: "proxy-capacity", GroupID: groupID, Workload: cfg.Workload, Stepped: cfg.Steps != nil, Planned: cfg.Repeat,
+	s := &SummaryReport{Tool: toolName, GroupID: groupID, Workload: cfg.Workload, Stepped: cfg.Steps != nil, Planned: cfg.Repeat,
 		Finished: len(rows), Interrupted: interrupted, PauseS: cfg.RepeatPause.Seconds(), MaxSpread: cfg.RepeatMaxSpread,
 		StartedAt: started, FinishedAt: finished, Labels: cfg.Labels.Map(), Runs: rows, Notes: []string{}}
 	if first != nil { // labels, tool version and generator host once
@@ -285,7 +285,7 @@ func buildSummary(cfg Config, groupID string, rows []RepeatRow, first *Report, i
 func renderSummary(s *SummaryReport) string {
 	var b strings.Builder
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	p("================ proxy-capacity repeat summary ================")
+	p("================ tunnelbench repeat summary ================")
 	p("STATUS: %s", s.Status)
 	for _, r := range s.Reasons {
 		p("  - %s", r)
@@ -296,7 +296,7 @@ func renderSummary(s *SummaryReport) string {
 	}
 	p("group id %s; workload %s; mode %s; %d of %d runs; pause %s", s.GroupID, kind, s.Mode, s.Finished, s.Planned,
 		fmtDurationShort(time.Duration(s.PauseS*float64(time.Second))))
-	p("tool     proxy-capacity %s; host %s (%s/%s)", toolVersionLine(s.ToolVersion), s.Host.Hostname, s.Host.OS, s.Host.Arch)
+	p("tool     tunnelbench %s; host %s (%s/%s)", toolVersionLine(s.ToolVersion), s.Host.Hostname, s.Host.OS, s.Host.Arch)
 	if len(s.Labels) > 0 {
 		keys := make([]string, 0, len(s.Labels))
 		for k := range s.Labels {
@@ -354,7 +354,7 @@ func writeSummary(dir string, s *SummaryReport) (jsonPath, txtPath string, err e
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
 	}
-	base := filepath.Join(dir, "proxy-capacity-"+s.GroupID+"-summary")
+	base := filepath.Join(dir, "tunnelbench-"+s.GroupID+"-summary")
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return "", "", err

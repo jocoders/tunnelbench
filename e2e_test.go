@@ -34,12 +34,12 @@ func binary(t *testing.T) string {
 			binPath = p
 			return
 		}
-		dir, err := os.MkdirTemp("", "proxy-capacity-e2e")
+		dir, err := os.MkdirTemp("", "tunnelbench-e2e")
 		if err != nil {
 			buildErr = err
 			return
 		}
-		binPath = filepath.Join(dir, "proxy-capacity")
+		binPath = filepath.Join(dir, "tunnelbench")
 		out, err := exec.Command("go", "build", "-tags", "kernelstub", "-o", binPath, ".").CombinedOutput()
 		if err != nil {
 			buildErr = fmt.Errorf("go build: %v\n%s", err, out)
@@ -48,7 +48,7 @@ func binary(t *testing.T) string {
 		if runtime.GOOS == "darwin" {
 			// Local-only workaround: recent macOS kills Go 1.21 binaries whose
 			// linker signature it rejects; an ad-hoc re-sign fixes it. Linux
-			// builds (the generator VPS) are unaffected.
+			// builds (the generator host) are unaffected.
 			_ = exec.Command("codesign", "-s", "-", "-f", binPath).Run()
 		}
 	})

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Only Linux (the generator VPS) and macOS are supported targets. On other
+// Only Linux (the generator host) and macOS are supported targets. On other
 // platforms the tool builds but refuses to read a password it cannot hide.
 
 func fdLimit() (cur, max uint64, err error) { return 0, 0, errors.New("unsupported platform") }

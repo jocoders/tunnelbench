@@ -120,13 +120,13 @@ func (c Config) TotalMbps() float64        { return c.MbpsPerClient * float64(c.
 // overflow for any Duration (Startup*5 can).
 func (c Config) rampSpread() time.Duration { return c.Startup/6*5 + c.Startup%6*5/6 }
 
-const usageText = `usage: proxy-capacity --clients N [options]
+const usageText = `usage: tunnelbench --clients N [options]
 
 After launch you are prompted, in this order, for:
   -  mode             proxy or direct (only on a terminal and only without --direct);
                       in direct mode only the test file URL and the workload options follow
   0. protocol         http or socks5 (only on a terminal and only without --protocol)
-  1. proxy host       gateway host name or IP (not the exit IP from the dashboard)
+  1. proxy host       host name or IP of the proxy entry point (gateway), not of an exit node
   2. proxy port       gateway proxy port for the selected protocol
   3. proxy username
   4. proxy password   (input hidden)
@@ -137,6 +137,7 @@ After launch you are prompted, in this order, for:
 Credentials are never accepted on the command line and never written to disk.
 
 options:
+  --version                    print version, commit and build date, then exit
   --clients N                  virtual customers (required, > 0; asked interactively when omitted)
   --connections-per-client N   concurrent tunnels per customer (default 50)
   --mbps-per-client X          payload Mbit/s per customer, TOTAL across its tunnels (default 3)
@@ -168,7 +169,7 @@ options:
                                not made and counts as generator_backlog (default 10000)
   --max-p99 D                  rate: FAIL when the steady total-latency p99 exceeds D (optional)
   --repeat N                   run the same test N times (1-10, default 1) with one set of answers and
-                               credentials, then write a summary with medians (proxy-capacity-<group>-summary)
+                               credentials, then write a summary with medians (tunnelbench-<group>-summary)
   --repeat-pause D             pause between repeated runs so servers recover (default 60s, 0-30m)
   --repeat-max-spread X        summary: a metric whose (max - min) / median exceeds X is noted unstable
                                (default 0.2; a note, not a failure)
@@ -193,12 +194,16 @@ options:
                                WARNING: labels are written to the reports in plain text; never put credentials there
   --max-error-rate X           highest steady-state error rate a passing run may have, 0 <= X < 1 (default 0.005)
 
-Host snapshots (read-only, Linux): proxy-capacity inspect static --role worker
-  (see proxy-capacity inspect --help)
+Host snapshots (read-only, Linux): tunnelbench inspect static --role worker
+  (see tunnelbench inspect --help)
+Combined report: tunnelbench report --run RUN.json --inspect SNAPSHOT.json ...
+  (see tunnelbench report --help)
+Shareable copies: tunnelbench redact [--keep-labels k1,k2] FILE...
+  (see tunnelbench redact --help)
 
 examples:
-  ./proxy-capacity --clients 30
-  ./proxy-capacity --clients 50 --duration 20m
+  ./tunnelbench --clients 30
+  ./tunnelbench --clients 50 --duration 20m
 `
 
 // flagValueErr matches the flag package's "invalid value" error so it can be
@@ -222,7 +227,7 @@ func parseFlags(args []string, out io.Writer) (Config, error) {
 // parameters are known.
 func parseFlagsSet(args []string, out io.Writer) (Config, map[string]bool, error) {
 	set := map[string]bool{}
-	fs := flag.NewFlagSet("proxy-capacity", flag.ContinueOnError)
+	fs := flag.NewFlagSet(toolName, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	cfg := Config{}
 	fs.IntVar(&cfg.Clients, "clients", 0, "")

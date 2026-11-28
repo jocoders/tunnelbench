@@ -181,7 +181,7 @@ func TestRepeatSeries(t *testing.T) {
 			ids[rep.Run.ID] = true
 			achieved = append(achieved, rep.Steady.AvgMbps)
 		}
-		if len(ids) != 3 || !strings.HasPrefix(filepath.Base(summaries[0]), "proxy-capacity-"+s.GroupID+"-summary") {
+		if len(ids) != 3 || !strings.HasPrefix(filepath.Base(summaries[0]), "tunnelbench-"+s.GroupID+"-summary") {
 			t.Fatalf("run ids %v, summary %s", ids, summaries[0])
 		}
 		var am *MetricSummary
@@ -193,7 +193,7 @@ func TestRepeatSeries(t *testing.T) {
 		if am == nil || am.Runs != 3 || am.Median != round3(median(achieved)) || am.Min > am.Median || am.Max < am.Median {
 			t.Fatalf("achieved_mbps %+v vs runs %v", am, achieved)
 		}
-		for _, w := range []string{"repeat 2/3 ", "=== repeat 1/3: PASS; achieved_mbps ", "--- repeat 3/3: pausing 1s", "proxy-capacity repeat summary", "summary saved: "} {
+		for _, w := range []string{"repeat 2/3 ", "=== repeat 1/3: PASS; achieved_mbps ", "--- repeat 3/3: pausing 1s", "tunnelbench repeat summary", "summary saved: "} {
 			if !strings.Contains(out.String(), w) {
 				t.Errorf("output lacks %q", w)
 			}

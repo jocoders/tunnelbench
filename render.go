@@ -13,7 +13,7 @@ func renderText(rep *Report) string {
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w, st, su, t := rep.Workload, rep.Steady, rep.Startup, rep.Tunnels
 
-	p("==================== proxy-capacity report ====================")
+	p("==================== tunnelbench report ====================")
 	if rep.Run.Mode == modeDirect {
 		p("CONTROL RUN (direct, no proxy) — compare with a proxy run of the same parameters")
 	}
@@ -375,7 +375,7 @@ func renderRunInfo(p func(string, ...any), r RunInfo) {
 	h := r.Host
 	p("run info")
 	p("  run id      %s", r.ID)
-	p("  tool        proxy-capacity %s", toolVersionLine(r.Tool))
+	p("  tool        tunnelbench %s", toolVersionLine(r.Tool))
 	p("  time (UTC)  %s -> %s", r.StartedAt, r.EndedAt)
 	if r.Workload != "" {
 		p("  workload    %s", r.Workload)

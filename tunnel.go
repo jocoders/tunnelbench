@@ -22,7 +22,7 @@ const (
 	dialTimeout    = 15 * time.Second
 	connectTimeout = 30 * time.Second // CONNECT response: gateway -> worker -> exit -> target dial
 	tlsTimeout     = 30 * time.Second
-	userAgent      = "proxy-capacity/1"
+	userAgent      = "tunnelbench/1"
 )
 
 // Proxy protocols selectable with --protocol or the first prompt.

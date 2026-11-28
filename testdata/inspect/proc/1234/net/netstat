@@ -1,0 +1,4 @@
+TcpExt: SyncookiesSent TCPRcvPruned TCPOFODrop TCPTimeouts TCPMemoryPressures TCPMemoryPressuresChrono TCPRcvQDrop ListenOverflows ListenDrops
+TcpExt: 0 0 3 3 1 40 100 0 0
+IpExt: InNoRoutes
+IpExt: 0
