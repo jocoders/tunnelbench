@@ -113,7 +113,10 @@ func (c *combined) loadRepeatRuns(dir string) {
 			continue
 		}
 		var candidates []string
-		if row.Report != "" {
+		switch {
+		case filepath.IsAbs(row.Report): // written to the temporary directory when the results directory failed
+			candidates = append(candidates, row.Report)
+		case row.Report != "":
 			candidates = append(candidates, filepath.Join(dir, row.Report))
 		}
 		for _, prefix := range []string{toolName, legacyToolName} { // reports from before the rename too
@@ -604,14 +607,14 @@ func renderCombined(c *combined) string {
 		p("- labels: %s", strings.Join(parts, " "))
 	}
 	p("")
-	p("| parameter | value | source |")
-	p("|---|---|---|")
+	pt := newMDTable("parameter", "value", "source")
 	for _, x := range params {
 		if x.Source == sourceNotUsed {
 			continue
 		}
-		p("| %s | %v | %s |", x.Name, x.Value, x.Source)
+		pt.row(x.Name, fmt.Sprintf("%v", x.Value), x.Source)
 	}
+	pt.write(p)
 	if c.Run != nil {
 		g := c.Run.GenHealth
 		p("")
@@ -669,14 +672,14 @@ func renderCombined(c *combined) string {
 			p("")
 			p("### Key gauges")
 			p("")
-			p("| scope | gauge | before | after |")
-			p("|---|---|---|---|")
+			gt := newMDTable("scope", "gauge", "before", "after")
 			for _, g := range s.Diff.Gauges {
 				if g.Before == g.After {
 					continue
 				}
-				p("| %s | %s | %s | %s |", g.Scope, g.Name, g.Before, g.After)
+				gt.row(g.Scope, g.Name, g.Before, g.After)
 			}
+			gt.write(p)
 		}
 	}
 	p("")
@@ -699,11 +702,11 @@ func renderCombined(c *combined) string {
 	p("")
 	p("## Data sources")
 	p("")
-	p("| file | kind | role | host | timestamp |")
-	p("|---|---|---|---|---|")
+	ft := newMDTable("file", "kind", "role", "host", "timestamp")
 	for _, f := range c.Inputs {
-		p("| %s | %s | %s | %s | %s |", filepath.Base(f.Path), f.Kind, f.Role, f.Host, f.Timestamp)
+		ft.row(filepath.Base(f.Path), f.Kind, f.Role, f.Host, f.Timestamp)
 	}
+	ft.write(p)
 	if len(c.Warnings) > 0 {
 		p("")
 		for _, w := range c.Warnings {

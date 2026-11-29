@@ -124,8 +124,20 @@ func TestInspectStatic(t *testing.T) {
 			own.Cgroup.Value != "/system.slice/docker-abc123.scope" || own.MemoryMax.Value != "1073741824" || own.CPUMax.Value != "200000 100000" {
 			t.Fatalf("pid 1234 %+v", own)
 		}
-		if len(own.NetNSSysctls) != 3 || own.NetNSSysctls[0].Value != "4096\t87380\t2097152" || own.NetNSSysctls[2].Value != "131072" {
+		if len(own.NetNSSysctls) != len(netnsSysctls) {
 			t.Fatalf("own netns sysctls %+v", own.NetNSSysctls)
+		}
+		wantNS := map[string]string{"net.ipv4.tcp_rmem": "4096\t87380\t2097152", "net.ipv4.tcp_notsent_lowat": "131072",
+			"net.ipv4.tcp_slow_start_after_idle": "0", "net.ipv4.ip_local_port_range": "1024\t65000",
+			"net.ipv4.ip_local_reserved_ports": "80,443,10000-10009", "net.ipv4.tcp_max_syn_backlog": "512", "net.core.somaxconn": "1024"}
+		for i, name := range netnsSysctls {
+			r := own.NetNSSysctls[i]
+			if r.Name != name {
+				t.Fatalf("netns sysctl %d is %s, want %s", i, r.Name, name)
+			}
+			if want, ok := wantNS[name]; ok && (r.Value != want || !r.ok()) {
+				t.Errorf("netns %s = %+v, want %q", name, r, want)
+			}
 		}
 		if host.PID != 5678 || host.NetNS.Value != "host" || len(host.NetNSSysctls) != 0 || host.MemoryMax.Status != readNotPresent {
 			t.Fatalf("pid 5678 %+v", host)
@@ -154,10 +166,12 @@ func TestInspectStatic(t *testing.T) {
 			hints[h.ID] = append(hints[h.ID], h.Text)
 		}
 		want := map[string][]string{
-			"tcp_mem":               {"TCP may use up to 1536 MB (38% of RAM); pressure (buffer trimming) starts at 512 MB — more than 25% of RAM can go to socket buffers (tcp_mem in 4096-byte pages)"},
-			"tcp_rmem_wmem":         {"one connection may buffer up to 6144 KB received and 4096 KB to send; a proxied tunnel uses 2 sockets (client side and upstream), so one tunnel may buffer up to 20480 KB and 1000 tunnels could need up to 20972 MB in the worst case (tcp_mem max is 1536 MB)"},
-			"ip_local_port_range":   {"28232 local ports (32768-60999) = at most 28232 concurrent outbound connections from one source IP to one destination IP:port"},
-			"conntrack":             {"conntrack is not loaded: no connection-tracking limit"},
+			"tcp_mem":             {"TCP may use up to 1536 MB (38% of RAM); pressure (buffer trimming) starts at 512 MB — more than 25% of RAM can go to socket buffers (tcp_mem in 4096-byte pages)"},
+			"tcp_rmem_wmem":       {"one connection may buffer up to 6144 KB received and 4096 KB to send; a proxied tunnel uses 2 sockets (client side and upstream), so one tunnel may buffer up to 20480 KB and 1000 tunnels could need up to 20972 MB in the worst case (tcp_mem max is 1536 MB)"},
+			"ip_local_port_range": {"28232 local ports (32768-60999) = at most 28232 concurrent outbound connections from one source IP to one destination IP:port"},
+			"conntrack":           {"conntrack is not loaded: no connection-tracking limit"},
+			// the container's own range minus its reserved ports inside it (80 and 443 are below 1024)
+			"process_local_ports":   {"gost (pid 1234) has its own network namespace: 63977 local ports (1024-65000) minus 10 reserved = at most 63967 concurrent outbound connections from one source IP to one destination IP:port"},
 			"accept_backlog":        {"a listener can queue at most 4096 accepted and 1024 half-open connections in a burst (somaxconn, tcp_max_syn_backlog)"},
 			"slow_start_after_idle": {"tcp_slow_start_after_idle = 1: long-lived connections that pause (idle tunnels, paced downloads) restart slow start and are slower right after the pause"},
 			"interfaces":            {"eth0: 10000 Mbit/s, MTU 1500, 2 rx / 2 tx queues", "lo: speed unknown, MTU 65536, 1 rx / 1 tx queues"},
@@ -200,7 +214,7 @@ func TestInspectStatic(t *testing.T) {
 		for _, w := range []string{"# inspect static — worker-nl-1 (worker)", "## Host", "## Limits at a glance", "## Sysctls", "| name | value | meaning |",
 			"| net.netfilter.nf_conntrack_max | _not present_ |", "## Interfaces", "| eth0 | 10000 | 1500 | 1000 | 2/2 |", "## Processes", "| gost | 1234 |", "## IPVS",
 			"- present: 2 virtual services"} {
-			if !strings.Contains(string(md), w) {
+			if !strings.Contains(mdUnpad(string(md)), w) {
 				t.Errorf("Markdown lacks %q", w)
 			}
 		}
@@ -226,4 +240,62 @@ func TestInspectStatic(t *testing.T) {
 			t.Errorf("non-Linux: exit %d %q", code, errOut.String())
 		}
 	})
+}
+
+// The netns reader is injectable: on a live host it joins the namespace with
+// setns; here a fake stands in and must be used for own-netns processes only.
+func TestInspectStaticNetnsReaderInjected(t *testing.T) {
+	root := copyTree(t, filepath.Join("testdata", "inspect"))
+	var calls []int
+	fake := func(pid int, names []string) []SysctlReading {
+		calls = append(calls, pid)
+		out := netnsStatusAll(names, readNeedsRoot)
+		for i, n := range names {
+			switch n {
+			case "net.ipv4.ip_local_port_range":
+				out[i] = SysctlReading{Name: n, Value: "20000\t20099", Status: readOK}
+			case "net.ipv4.ip_local_reserved_ports":
+				out[i] = SysctlReading{Name: n, Value: "", Status: readOK}
+			}
+		}
+		return out
+	}
+	s := collectStatic(staticOptions{Root: root, Role: "worker", Processes: []string{"gost"}, PageSize: 4096,
+		Now: time.Date(2026, 11, 27, 14, 30, 0, 0, time.UTC), NetnsReader: fake})
+	if len(calls) != 1 || calls[0] != 1234 {
+		t.Fatalf("reader called for %v, want only pid 1234 (own netns)", calls)
+	}
+	if r := s.Processes[0].netnsSysctl("net.ipv4.tcp_rmem"); r.Status != readNeedsRoot {
+		t.Errorf("tcp_rmem %+v, want needs root from the reader (not the fixture file)", r)
+	}
+	var hint string
+	for _, h := range s.Hints {
+		if h.ID == "process_local_ports" {
+			hint = h.Text
+		}
+	}
+	if want := "gost (pid 1234) has its own network namespace: 100 local ports (20000-20099) minus 0 reserved = at most 100 concurrent outbound connections from one source IP to one destination IP:port"; hint != want {
+		t.Errorf("hint %q\nwant %q", hint, want)
+	}
+	md := mdUnpad(renderStaticMarkdown(s))
+	if !strings.Contains(md, "Sysctls inside the network namespace of gost (pid 1234)") || !strings.Contains(md, "| net.ipv4.ip_local_port_range | 20000 20099 |") {
+		t.Errorf("markdown lacks the netns table:\n%s", md)
+	}
+}
+
+func TestCountReservedPorts(t *testing.T) {
+	for _, c := range []struct {
+		list   string
+		lo, hi int64
+		want   int64
+	}{
+		{"", 1024, 65000, 0},
+		{"80,443,10000-10009", 1024, 65000, 10},
+		{"30000-30010,30005,29990-30000", 30000, 30005, 6}, // overlaps counted once, clipped to the range
+		{"bad,5-3,40000", 32768, 60999, 1},
+	} {
+		if got := countReservedPorts(c.list, c.lo, c.hi); got != c.want {
+			t.Errorf("countReservedPorts(%q, %d, %d) = %d, want %d", c.list, c.lo, c.hi, got, c.want)
+		}
+	}
 }

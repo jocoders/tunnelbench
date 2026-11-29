@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -774,6 +775,39 @@ func fmtBytes(n int64) string {
 	return fmt.Sprintf("%d B", n)
 }
 
+// checkWritableDir creates dir if missing and proves a file can be created in
+// it, so a run never finishes only to lose its report.
+func checkWritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".tunnelbench-write-check-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	f.Close()
+	return os.Remove(name)
+}
+
+// writeWithFallback writes to dir; if that fails (the directory changed
+// during the run), it writes to the OS temporary directory instead and says
+// where. The error is returned only when both fail.
+func writeWithFallback(dir, what string, stderr io.Writer, write func(dir string) (string, string, error)) (jsonPath, txtPath string, err error) {
+	jsonPath, txtPath, err = write(dir)
+	if err == nil {
+		return jsonPath, txtPath, nil
+	}
+	fmt.Fprintf(stderr, "error: writing %s to %s: %v\n", what, dir, err)
+	tmp := os.TempDir()
+	jsonPath, txtPath, err2 := write(tmp)
+	if err2 != nil {
+		return "", "", fmt.Errorf("%v; the fallback to %s failed too: %v", err, tmp, err2)
+	}
+	fmt.Fprintf(stderr, "%s saved to the temporary directory instead: %s\n", what, jsonPath)
+	return jsonPath, txtPath, nil
+}
+
 func writeReports(dir string, rep *Report) (jsonPath, txtPath string, err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
@@ -811,6 +845,12 @@ func (r *Runner) generatorHealth(hasSteady bool, g GeneratorReport) GeneratorHea
 	switch {
 	case !r.tcpStart.ok || !r.tcpEnd.ok || (hasSteady && !r.tcpSteady.ok):
 		h.UnavailableReason = "kernel TCP counters (/proc/net/netstat, /proc/net/snmp, /proc/net/sockstat) not available on " + runtime.GOOS
+		for _, s := range []tcpSnapshot{r.tcpStart, r.tcpSteady, r.tcpEnd} {
+			if !s.ok && s.failure != "" {
+				h.UnavailableReason = "kernel TCP counters not readable: " + s.failure
+				break
+			}
+		}
 		h.PeakTCPMemPages, h.PeakTCPMemPagesSteady = -1, -1
 	case hasSteady:
 		h.Available = true

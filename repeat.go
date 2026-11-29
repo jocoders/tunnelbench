@@ -415,11 +415,14 @@ func runRepeat(ctx context.Context, cfg Config, d *Dialer, meta RunMeta, stdout,
 		}
 		fmt.Fprint(stdout, "\n"+renderText(rep))
 		row := RepeatRow{Run: i, RunID: rep.Run.ID, Status: rep.Status, metrics: runKeyMetrics(rep)}
-		if jsonPath, txtPath, werr := writeReports(cfg.ResultsDir, rep); werr != nil {
+		if jsonPath, txtPath, werr := writeWithFallback(cfg.ResultsDir, "report", stderr, func(dir string) (string, string, error) { return writeReports(dir, rep) }); werr != nil {
 			fmt.Fprintf(stderr, "error: writing report: %v\n", werr)
 			row.Error = "report not written: " + werr.Error()
 		} else {
 			row.Report = filepath.Base(jsonPath)
+			if filepath.Dir(jsonPath) != filepath.Clean(cfg.ResultsDir) {
+				row.Report = jsonPath // written to the fallback directory: keep where it is
+			}
 			fmt.Fprintf(stdout, "report saved: %s\n              %s\n", txtPath, jsonPath)
 		}
 		rows = append(rows, row)
@@ -431,7 +434,7 @@ func runRepeat(ctx context.Context, cfg Config, d *Dialer, meta RunMeta, stdout,
 	}
 	s := buildSummary(cfg, groupID, rows, first, interrupted, started, time.Now())
 	fmt.Fprint(stdout, "\n"+renderSummary(s))
-	jsonPath, txtPath, werr := writeSummary(cfg.ResultsDir, s)
+	jsonPath, txtPath, werr := writeWithFallback(cfg.ResultsDir, "summary", stderr, func(dir string) (string, string, error) { return writeSummary(dir, s) })
 	if werr != nil {
 		fmt.Fprintf(stderr, "error: writing summary: %v\n", werr)
 	} else {

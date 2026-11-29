@@ -49,7 +49,49 @@ type Reading struct {
 func (r Reading) ok() bool { return r.Status == readOK }
 
 // inspector reads below root ("/" on a real host).
-type inspector struct{ root string }
+type inspector struct {
+	root string
+	// netnsRead reads sysctls inside the network namespace of a process.
+	netnsRead netnsReader
+}
+
+// netnsReader returns one reading per name, in order, as seen from inside the
+// network namespace of pid. /proc/sys/net/* answers for the namespace of the
+// READING thread, so the live reader joins the namespace (setns) instead of
+// reading /proc/PID/root/proc/sys, which shows the host's values.
+type netnsReader func(pid int, names []string) []SysctlReading
+
+// newInspector: a nil reader means setns on the live host (root "/") and the
+// fixture tree for any other root.
+func newInspector(root string, read netnsReader) inspector {
+	in := inspector{root: root, netnsRead: read}
+	if in.netnsRead == nil {
+		in.netnsRead = in.fileNetnsReader
+		if root == "/" {
+			in.netnsRead = setnsSysctls
+		}
+	}
+	return in
+}
+
+// fileNetnsReader reads a fixture tree laid out as <root>/proc/PID/root/proc/sys/...
+func (in inspector) fileNetnsReader(pid int, names []string) []SysctlReading {
+	out := make([]SysctlReading, 0, len(names))
+	for _, name := range names {
+		r := in.read(fmt.Sprintf("/proc/%d/root", pid) + sysctlPath(name))
+		out = append(out, SysctlReading{Name: name, Value: r.Value, Status: r.Status})
+	}
+	return out
+}
+
+// netnsStatusAll gives every name the same status (namespace not joinable).
+func netnsStatusAll(names []string, status string) []SysctlReading {
+	out := make([]SysctlReading, 0, len(names))
+	for _, name := range names {
+		out = append(out, SysctlReading{Name: name, Status: status})
+	}
+	return out
+}
 
 func (in inspector) path(p string) string {
 	return filepath.Join(in.root, filepath.FromSlash(strings.TrimPrefix(p, "/")))
@@ -111,7 +153,10 @@ var staticSysctls = []sysctlDef{
 }
 
 // Sysctls also read inside a process's own network namespace.
-var netnsSysctls = []string{"net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem", "net.ipv4.tcp_notsent_lowat"}
+var netnsSysctls = []string{
+	"net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem", "net.ipv4.tcp_notsent_lowat", "net.ipv4.tcp_slow_start_after_idle",
+	"net.ipv4.ip_local_port_range", "net.ipv4.ip_local_reserved_ports", "net.ipv4.tcp_max_syn_backlog", "net.core.somaxconn",
+}
 
 func sysctlPath(name string) string { return "/proc/sys/" + strings.ReplaceAll(name, ".", "/") }
 
@@ -173,6 +218,30 @@ var staticHints = []hintRule{
 		}
 		return []string{fmt.Sprintf("%d local ports (%d-%d) = at most %d concurrent outbound connections from one source IP to one destination IP:port",
 			v[1]-v[0]+1, v[0], v[1], v[1]-v[0]+1)}
+	}},
+	{"process_local_ports", func(s *StaticSnapshot) []string {
+		var out []string
+		for _, p := range s.Processes {
+			if p.NetNS.Value != "own" || len(p.NetNSSysctls) == 0 {
+				continue
+			}
+			rng, res := p.netnsSysctl("net.ipv4.ip_local_port_range"), p.netnsSysctl("net.ipv4.ip_local_reserved_ports")
+			v := parsePortRange(rng)
+			if v == nil {
+				out = append(out, fmt.Sprintf("%s (pid %d) has its own network namespace; its local ports: %s", p.Name, p.PID, rng.Status))
+				continue
+			}
+			total := v[1] - v[0] + 1
+			if !res.ok() {
+				out = append(out, fmt.Sprintf("%s (pid %d) has its own network namespace: %d local ports (%d-%d), reserved ports %s = at most %d concurrent outbound connections from one source IP to one destination IP:port",
+					p.Name, p.PID, total, v[0], v[1], res.Status, total))
+				continue
+			}
+			reserved := countReservedPorts(res.Value, v[0], v[1])
+			out = append(out, fmt.Sprintf("%s (pid %d) has its own network namespace: %d local ports (%d-%d) minus %d reserved = at most %d concurrent outbound connections from one source IP to one destination IP:port",
+				p.Name, p.PID, total, v[0], v[1], reserved, total-reserved))
+		}
+		return out
 	}},
 	{"process_open_files", func(s *StaticSnapshot) []string {
 		var out []string
@@ -383,6 +452,53 @@ func (s *StaticSnapshot) triple(name string) []uint64 {
 	return nil
 }
 
+func (p StaticProcess) netnsSysctl(name string) SysctlReading {
+	for _, r := range p.NetNSSysctls {
+		if r.Name == name {
+			return r
+		}
+	}
+	return SysctlReading{Name: name, Status: readNotPresent}
+}
+
+func parsePortRange(r SysctlReading) []int64 {
+	f := strings.Fields(r.Value)
+	if !r.ok() || len(f) != 2 {
+		return nil
+	}
+	a, e1 := strconv.ParseInt(f[0], 10, 64)
+	b, e2 := strconv.ParseInt(f[1], 10, 64)
+	if e1 != nil || e2 != nil || b < a {
+		return nil
+	}
+	return []int64{a, b}
+}
+
+// countReservedPorts counts the distinct ports of an ip_local_reserved_ports
+// list ("80,443,10000-10009") that fall inside lo..hi.
+func countReservedPorts(list string, lo, hi int64) int64 {
+	seen := map[int64]bool{}
+	for _, item := range strings.Split(strings.TrimSpace(list), ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		a, b, isRange := strings.Cut(item, "-")
+		from, err1 := strconv.ParseInt(a, 10, 64)
+		to, err2 := from, error(nil)
+		if isRange {
+			to, err2 = strconv.ParseInt(b, 10, 64)
+		}
+		if err1 != nil || err2 != nil || to < from {
+			continue
+		}
+		for port := max(from, lo); port <= min(to, hi); port++ {
+			seen[port] = true
+		}
+	}
+	return int64(len(seen))
+}
+
 func (s *StaticSnapshot) pair(name string) []int64 {
 	r := s.sysctl(name)
 	f := strings.Fields(r.Value)
@@ -406,10 +522,13 @@ type staticOptions struct {
 	Labels     *LabelSet
 	PageSize   int // bytes; 0 = this host's when root is "/", else 4096
 	Now        time.Time
+	// NetnsReader reads sysctls inside a process's network namespace. nil:
+	// setns on the live host (root "/"), the fixture tree otherwise.
+	NetnsReader netnsReader
 }
 
 func collectStatic(o staticOptions) *StaticSnapshot {
-	in := inspector{root: o.Root}
+	in := newInspector(o.Root, o.NetnsReader)
 	s := &StaticSnapshot{Sysctls: []SysctlReading{}, Interfaces: []StaticInterface{}, Processes: []StaticProcess{}, Hints: []Hint{}}
 	s.SchemaVersion, s.Kind, s.Role = inspectSchemaVersion, "static", o.Role
 	s.Timestamp = o.Now.UTC().Format(time.RFC3339)
@@ -598,10 +717,7 @@ func (in inspector) processes(names []string) []StaticProcess {
 			p.NetNS = Reading{Value: "host", Status: readOK}
 		default:
 			p.NetNS = Reading{Value: "own", Status: readOK}
-			for _, name := range netnsSysctls {
-				r := in.read(base + "root" + sysctlPath(name))
-				p.NetNSSysctls = append(p.NetNSSysctls, SysctlReading{Name: name, Value: r.Value, Status: r.Status})
-			}
+			p.NetNSSysctls = in.netnsRead(pid, netnsSysctls)
 		}
 		out = append(out, p)
 	}
@@ -683,46 +799,51 @@ func renderStaticMarkdown(s *StaticSnapshot) string {
 	p("")
 	p("## Sysctls")
 	p("")
-	p("| name | value | meaning |")
-	p("|---|---|---|")
+	st := newMDTable("name", "value", "meaning")
 	for _, r := range s.Sysctls {
-		v := r.Value
+		v := strings.ReplaceAll(r.Value, "\t", " ") // a tab cannot be aligned in a terminal
 		if !r.ok() {
 			v = "_" + r.Status + "_"
 		}
-		p("| %s | %s | %s |", r.Name, mdEscape(v), mdEscape(r.Meaning))
+		st.row(r.Name, mdEscape(v), mdEscape(r.Meaning))
 	}
+	st.write(p)
 	p("")
 	p("## Interfaces")
 	p("")
-	p("| interface | speed (Mbit/s) | MTU | tx_queue_len | rx/tx queues |")
-	p("|---|---|---|---|---|")
+	it := newMDTable("interface", "speed (Mbit/s)", "MTU", "tx_queue_len", "rx/tx queues")
 	for _, i := range s.Interfaces {
-		p("| %s | %s | %s | %s | %d/%d |", i.Name, readingText(i.SpeedMbps), readingText(i.MTU), readingText(i.TxQueueLen), i.RxQueues, i.TxQueues)
+		it.row(i.Name, readingText(i.SpeedMbps), readingText(i.MTU), readingText(i.TxQueueLen), fmt.Sprintf("%d/%d", i.RxQueues, i.TxQueues))
 	}
+	it.write(p)
 	p("")
 	p("## Processes")
 	p("")
 	if len(s.Processes) == 0 {
 		p("none requested (use --process name1,name2) or none found")
 	} else {
-		p("| process | pid | open files soft/hard | cgroup | memory.max | cpu.max | netns | netns tcp_rmem / tcp_wmem / tcp_notsent_lowat |")
-		p("|---|---|---|---|---|---|---|---|")
+		pt := newMDTable("process", "pid", "open files soft/hard", "cgroup", "memory.max", "cpu.max", "netns")
 		for _, x := range s.Processes {
-			var ns []string
+			pt.row(x.Name, fmt.Sprint(x.PID), readingText(x.OpenFilesSoft)+"/"+readingText(x.OpenFilesHard),
+				mdEscape(readingText(x.Cgroup)), readingText(x.MemoryMax), readingText(x.CPUMax), readingText(x.NetNS))
+		}
+		pt.write(p)
+		for _, x := range s.Processes {
+			if len(x.NetNSSysctls) == 0 {
+				continue
+			}
+			p("")
+			p("Sysctls inside the network namespace of %s (pid %d):", x.Name, x.PID)
+			p("")
+			nt := newMDTable("sysctl", "value")
 			for _, r := range x.NetNSSysctls {
 				v := r.Value
 				if !r.ok() {
-					v = "(" + r.Status + ")"
+					v = r.Status
 				}
-				ns = append(ns, v)
+				nt.row(r.Name, mdEscape(strings.ReplaceAll(v, "\t", " ")))
 			}
-			nsText := "-"
-			if len(ns) > 0 {
-				nsText = strings.Join(ns, " / ")
-			}
-			p("| %s | %d | %s/%s | %s | %s | %s | %s | %s |", x.Name, x.PID, readingText(x.OpenFilesSoft), readingText(x.OpenFilesHard),
-				mdEscape(readingText(x.Cgroup)), readingText(x.MemoryMax), readingText(x.CPUMax), readingText(x.NetNS), nsText)
+			nt.write(p)
 		}
 	}
 	for _, x := range s.Processes {

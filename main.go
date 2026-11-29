@@ -73,8 +73,10 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	if tunnelsKnown && !hostChecks() {
 		return exitUsage
 	}
-	if err := os.MkdirAll(cfg.ResultsDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "error: cannot create results directory: %v\n", err)
+	if err := checkWritableDir(cfg.ResultsDir); err != nil {
+		fmt.Fprintf(stderr, "error: results directory %s is not writable: %v\n"+
+			"no test was started. A directory created by a sudo run (e.g. sudo tunnelbench inspect) belongs to root:\n"+
+			"  fix it with: sudo chown -R \"$(id -un)\" %s\n  or pass --results-dir DIR\n", cfg.ResultsDir, err, cfg.ResultsDir)
 		return exitUsage
 	}
 	if tunnelsKnown {
@@ -143,7 +145,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	runner.meta = &RunMeta{Labels: cfg.Labels, Flags: set, Asked: asked, Host: hostInfo(), Tool: toolInfo()}
 	rep := runner.Run(ctx, pf)
 	fmt.Fprint(stdout, "\n"+renderText(rep))
-	jsonPath, txtPath, werr := writeReports(cfg.ResultsDir, rep)
+	jsonPath, txtPath, werr := writeWithFallback(cfg.ResultsDir, "report", stderr, func(dir string) (string, string, error) { return writeReports(dir, rep) })
 	if werr != nil {
 		fmt.Fprintf(stderr, "error: writing report: %v\n", werr)
 	} else {

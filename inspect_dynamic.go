@@ -187,7 +187,7 @@ func (in inspector) count(p string) DynCount {
 }
 
 func collectDynamic(o dynamicOptions) *DynamicSnapshot {
-	in := inspector{root: o.Root}
+	in := newInspector(o.Root, nil)
 	if o.CPUSample == 0 {
 		o.CPUSample = time.Second
 	}
@@ -360,14 +360,14 @@ func renderNetCounters(p func(string, ...any), nc NetCounters) {
 		p("- %s", nc.Status)
 		return
 	}
-	p("| counter | value |")
-	p("|---|---|")
+	t := newMDTable("counter", "value")
 	for _, k := range sortedKeys(nc.Counters) {
-		p("| %s | %d |", k, nc.Counters[k])
+		t.row(k, fmt.Sprint(nc.Counters[k]))
 	}
 	for _, k := range sortedKeys(nc.Gauges) {
-		p("| %s (gauge) | %d |", k, nc.Gauges[k])
+		t.row(k+" (gauge)", fmt.Sprint(nc.Gauges[k]))
 	}
+	t.write(p)
 }
 
 func renderDynamicMarkdown(s *DynamicSnapshot) string {
@@ -394,13 +394,13 @@ func renderDynamicMarkdown(s *DynamicSnapshot) string {
 	p("")
 	p("## Interfaces")
 	p("")
-	p("| interface | rx bytes | tx bytes | rx packets | tx packets | rx errors | tx errors | rx dropped | tx dropped |")
-	p("|---|---|---|---|---|---|---|---|---|")
+	it := newMDTable("interface", "rx bytes", "tx bytes", "rx packets", "tx packets", "rx errors", "tx errors", "rx dropped", "tx dropped")
 	for _, i := range s.Interfaces {
 		c := i.Counters
-		p("| %s | %d | %d | %d | %d | %d | %d | %d | %d |", i.Name, c["rx_bytes"], c["tx_bytes"], c["rx_packets"], c["tx_packets"],
-			c["rx_errors"], c["tx_errors"], c["rx_dropped"], c["tx_dropped"])
+		it.row(i.Name, fmt.Sprint(c["rx_bytes"]), fmt.Sprint(c["tx_bytes"]), fmt.Sprint(c["rx_packets"]), fmt.Sprint(c["tx_packets"]),
+			fmt.Sprint(c["rx_errors"]), fmt.Sprint(c["tx_errors"]), fmt.Sprint(c["rx_dropped"]), fmt.Sprint(c["tx_dropped"]))
 	}
+	it.write(p)
 	p("")
 	p("## Processes")
 	p("")
@@ -669,32 +669,32 @@ func renderDiffMarkdown(d *DiffReport) string {
 	if len(d.Processes) == 0 {
 		p("none in the snapshots")
 	} else {
-		p("| process | pid before | pid after | status |")
-		p("|---|---|---|---|")
+		pt := newMDTable("process", "pid before", "pid after", "status")
 		for _, x := range d.Processes {
-			p("| %s | %d | %d | %s |", x.Name, x.PIDBefore, x.PIDAfter, x.Status)
+			pt.row(x.Name, fmt.Sprint(x.PIDBefore), fmt.Sprint(x.PIDAfter), x.Status)
 		}
+		pt.write(p)
 	}
 	p("")
 	p("## Counters")
 	p("")
-	p("| scope | counter | before | after | delta |")
-	p("|---|---|---|---|---|")
+	ct := newMDTable("scope", "counter", "before", "after", "delta")
 	for _, c := range d.Counters {
 		delta := fmt.Sprintf("+%d", c.Delta)
 		if c.Reset {
 			delta = "reset"
 		}
-		p("| %s | %s | %d | %d | %s |", c.Scope, c.Name, c.Before, c.After, delta)
+		ct.row(c.Scope, c.Name, fmt.Sprint(c.Before), fmt.Sprint(c.After), delta)
 	}
+	ct.write(p)
 	p("")
 	p("## Gauges")
 	p("")
-	p("| scope | gauge | before | after |")
-	p("|---|---|---|---|")
+	gt := newMDTable("scope", "gauge", "before", "after")
 	for _, g := range d.Gauges {
-		p("| %s | %s | %s | %s |", g.Scope, g.Name, g.Before, g.After)
+		gt.row(g.Scope, g.Name, g.Before, g.After)
 	}
+	gt.write(p)
 	return b.String()
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"runtime"
 	"strconv"
@@ -262,6 +263,9 @@ type tcpSnapshot struct {
 	counters tcpCounters
 	memPages int64 // sockstat "TCP: ... mem N" (pages)
 	inUse    int64 // sockstat "TCP: inuse N"
+	// failure says why ok is false (the file or the field), for the report;
+	// empty when the files do not exist on this OS.
+	failure string
 }
 
 // parseProcPairs parses the header/value line pairs of /proc/net/netstat or
@@ -315,14 +319,14 @@ func parseTCPSnapshot(netstat, snmp, sockstat string) (tcpSnapshot, error) {
 		dst  *uint64
 	}{
 		{ext, "TCPRcvQDrop", &s.counters.RcvQDrop}, {ext, "TCPMemoryPressures", &s.counters.MemoryPressures},
-		{ext, "TCPRcvPruned", &s.counters.RcvPruned}, {ext, "TCPOFODrop", &s.counters.OFODrop},
+		{ext, "RcvPruned", &s.counters.RcvPruned}, {ext, "TCPOFODrop", &s.counters.OFODrop},
 		{ext, "TCPTimeouts", &s.counters.Timeouts},
 		{tcp, "RetransSegs", &s.counters.RetransSegs}, {tcp, "OutSegs", &s.counters.OutSegs}, {tcp, "InSegs", &s.counters.InSegs},
 	}
 	for _, f := range fields {
 		v, err := pickUint(f.m, f.name)
 		if err != nil {
-			return s, err
+			return s, fmt.Errorf("field %s: %w", f.name, err)
 		}
 		*f.dst = v
 	}
@@ -354,15 +358,20 @@ func parseTCPSnapshot(netstat, snmp, sockstat string) (tcpSnapshot, error) {
 
 // readTCPSnapshot reads the live kernel state; ok is false if unavailable.
 func readTCPSnapshot() tcpSnapshot {
-	ns, err1 := os.ReadFile(procNetNetstat)
-	sn, err2 := os.ReadFile(procNetSNMP)
-	ss, err3 := os.ReadFile(procNetSockstat)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return tcpSnapshot{}
+	var texts [3]string
+	for i, path := range []string{procNetNetstat, procNetSNMP, procNetSockstat} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			if runtime.GOOS != "linux" && errors.Is(err, fs.ErrNotExist) {
+				return tcpSnapshot{} // no /proc here: the generic "not available on <GOOS>"
+			}
+			return tcpSnapshot{failure: err.Error()}
+		}
+		texts[i] = string(b)
 	}
-	s, err := parseTCPSnapshot(string(ns), string(sn), string(ss))
+	s, err := parseTCPSnapshot(texts[0], texts[1], texts[2])
 	if err != nil {
-		return tcpSnapshot{}
+		return tcpSnapshot{failure: "parsing /proc/net/netstat, /proc/net/snmp, /proc/net/sockstat: " + err.Error()}
 	}
 	return s
 }

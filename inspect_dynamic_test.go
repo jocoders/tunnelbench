@@ -68,7 +68,7 @@ func TestInspectDynamic(t *testing.T) {
 	if host.PID != 5678 || host.NetNS.Value != "host" || host.NetNSCounters != nil || host.OpenFDs.Value != 2 || host.MemoryCurrent.Status != readNotPresent {
 		t.Fatalf("pid 5678 %+v", host)
 	}
-	md := renderDynamicMarkdown(s)
+	md := mdUnpad(renderDynamicMarkdown(s))
 	for _, w := range []string{"# inspect dynamic — worker-nl-1 (worker)", "- CPU: 36.2% busy, 4.3% steal over 1 s", "| TcpExt.TCPTimeouts | 41 |",
 		"| sockstat.mem (gauge) | 31000 |", "### gost (pid 1234)", "conntrack entries: (not present (conntrack not loaded)); IPVS connections: 2"} {
 		if !strings.Contains(md, w) {
@@ -151,7 +151,7 @@ func TestInspectDiff(t *testing.T) {
 	if statuses["1234>1234"] != "same" || statuses["5678>6000"] != "restarted" || len(d.Processes) != 2 {
 		t.Fatalf("processes %+v", d.Processes)
 	}
-	md := renderDiffMarkdown(d)
+	md := mdUnpad(renderDiffMarkdown(d))
 	if i, j := strings.Index(md, "## What grew"), strings.Index(md, "## Counters"); i < 0 || j < i ||
 		!strings.Contains(md, "| host | TcpExt.TCPTimeouts | 41 | 5 | reset |") || !strings.Contains(md, "| gost (pid 1234) | memory.current | 734.0 MB | 1.07 GB |") {
 		t.Fatalf("Markdown:\n%s", md)

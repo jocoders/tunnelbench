@@ -139,14 +139,14 @@ func TestCombinedReport(t *testing.T) {
 		"- server events: 3 critical, 5 warning", "- achieved ", "pass criteria (every customer", "| clients | 2 |",
 		"- critical: oom_kill +1 in gost cgroup", "| before.json | dynamic | worker | worker-nl-1 |", "| run.json | run | generator |",
 		"- warning: egress-1 (exit): no dynamic snapshots and no diff"} {
-		if !strings.Contains(md, w) {
+		if !strings.Contains(mdUnpad(md), w) {
 			t.Errorf("report lacks %q", w)
 		}
 	}
-	ds := md[strings.Index(md, "## Data sources"):]
+	ds := mdUnpad(md[strings.Index(md, "## Data sources"):])
 	var rows []string
 	for _, line := range strings.Split(ds, "\n") {
-		if strings.HasPrefix(line, "| ") && !strings.HasPrefix(line, "| file ") {
+		if strings.HasPrefix(line, "| ") && !strings.HasPrefix(line, "| file ") && !strings.HasPrefix(line, "| -") {
 			rows = append(rows, strings.Split(line, " | ")[0][2:])
 		}
 	}
@@ -255,7 +255,7 @@ func TestCombinedRepeatSummary(t *testing.T) {
 		!strings.Contains(md, "- time span (UTC): "+s.StartedAt.UTC().Format(time.RFC3339)+" -> "+s.FinishedAt.UTC().Format(time.RFC3339)) {
 		t.Errorf("summary block:\n%s", md[:800])
 	}
-	ds := md[strings.Index(md, "## Data sources"):]
+	ds := mdUnpad(md[strings.Index(md, "## Data sources"):])
 	i, j, k := strings.Index(ds, "| repeat-summary |"), strings.Index(ds, "| run (repeat 1/3) |"), strings.Index(ds, "| dynamic | worker |")
 	if i < 0 || j < 0 || k < 0 || !(i < k && j < k) || !strings.Contains(ds, "| run (repeat 2/3) |") {
 		t.Errorf("data sources:\n%s", ds)
